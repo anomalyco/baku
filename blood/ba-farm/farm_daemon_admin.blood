@@ -348,16 +348,16 @@ priv fn dma_home_op(op: u8, payload: [u8], s: view dm_HomeSrv, fd: i32) -> Resul
         let id_text = dma_str(payload)?
         let trimmed = std.text.trim(id_text.clone())
         if trimmed.len() == 0u64 { return .Err(dm_reject("unknown worker or invitation '${id_text}'")) }
-        let removed_trust = false; let removed_cloud = false; let peer_opt: Option<[u8; 32]> = .None
+        let removed_trust = false; let removed_cloud = false
         if trimmed.len() == 32u64 && is_lower_hex_exact(trimmed.clone(), 32u64) {
             let id = match ad_parse_id16(trimmed.clone()) { .Ok(v) => v, .Err(e) => return .Err(e) }
             let rr = broker_revoke_invite_atomic(s.net, s.broker, s.trust, s.cas, s.auth, id, .None, true, false)
-            if rr.2 is .Some(p) { peer_opt = .Some(p); broker_finish_peer_revoke_stop(s.net, s.broker, s.auth, p, "revoked".clone(), rr.3.view_of(), 150u64, s.stop) }
+            if rr.2 is .Some(p) { broker_finish_peer_revoke_stop(s.net, s.broker, s.auth, p, "revoked".clone(), rr.3.view_of(), 150u64, s.stop) }
             let tr = rr.1?; if rr.0 { removed_cloud = true }; if tr { removed_trust = true }
         } else if trimmed.len() == 64u64 && is_lower_hex_exact(trimmed.clone(), 64u64) {
             let rawp = match hex_decode_32(trimmed.clone()) { .Ok(v) => v, .Err(_) => return .Err(dm_reject("unknown worker or invitation '${id_text}'")) }
             let rr = broker_revoke_peer_atomic(s.net, s.broker, s.trust, s.cas, s.auth, rawp)
-            if rr.0 || rr.1 is .Ok(true) { peer_opt = .Some(rawp); broker_finish_peer_revoke_stop(s.net, s.broker, s.auth, rawp, "revoked".clone(), rr.2.view_of(), 150u64, s.stop) }
+            if rr.0 || rr.1 is .Ok(true) { broker_finish_peer_revoke_stop(s.net, s.broker, s.auth, rawp, "revoked".clone(), rr.2.view_of(), 150u64, s.stop) }
             let tr = rr.1?; if rr.0 { removed_cloud = true }; if tr { removed_trust = true }
         } else {
             return .Err(dm_reject("unknown worker or invitation '${id_text}'"))
