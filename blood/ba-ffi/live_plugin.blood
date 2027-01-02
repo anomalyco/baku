@@ -490,6 +490,15 @@ priv fn lp_exec_plugin(
             if updated.edited || updated.saved_in_run {
                 updated.warm_worker_id = 0u64
                 let _ = updated.custom_props.remove("film.warm_meta".clone())
+                if !updated.snows.is_empty() || !updated.liquids.is_empty() {
+                    let sync_res: Result<bool, FfiError> = try sim_persist_sync_sim_keys(mut updated)
+                    match sync_res {
+                        .Ok(synced) => if synced { updated.overlay.dirty = true },
+                        .Err(err) => {
+                            return .Ok(lp_fail_resp("program.run: failed to sync simulation keys: ${err.message}", stdout_text, false, BA_INVALID_ARGUMENT))
+                        },
+                    }
+                }
                 let mf: u32 = if updated.frame_current < 0i32 { 0u32 } else { updated.frame_current.to_u32() }
                 match engine_materialize_overlay_classified(mut updated, mf) {
                     .Ok(_) => {},
@@ -504,9 +513,6 @@ priv fn lp_exec_plugin(
                         }
                         return .Err(ce)
                     },
-                }
-                if !updated.snows.is_empty() && !updated.liquids.is_empty() {
-                    let _ = sim_persist_sync_coupled_keys(mut updated)
                 }
                 let specs_encoded = sim_specs_encode_scene(updated)
                 match apply_scene_to_cmd_engine(updated, mut e) {
@@ -1254,6 +1260,9 @@ pub layer PluginSvcLive: ba_commands.svc.host.PluginSvc needs {
             .Ok(v) => v,
             .Err(e) => return .Err(ba_commands.jv.err_internal(e.message)),
         }
+        // Drain any unconsumed shader-limit notices left by an earlier in-script
+        // render on this shared worker so they are not attributed to this snapshot.
+        let _ = lr_warm_take_shader_limits(wid)
         let target = if samples < 1u32 { 1u32 } else { samples }
         let submit_res: Result<u64, FfiError> = try lr_warm_submit_need(
             wid,

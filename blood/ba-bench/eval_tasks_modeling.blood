@@ -329,6 +329,10 @@ priv fn mg_has_call(stripped: str, name: str) -> bool {
                     } else {
                         if pb == 46u8 || pb == 58u8 {
                             is_member = true
+                        } else if pb == 110u8 && p >= 2u64 && stripped.byte(p - 2u64) == 102u8
+                            && (p == 2u64 || !mg_is_ident_byte(stripped.byte(p - 3u64))) {
+                            // fn <name>( is a declaration, not a call.
+                            is_member = true
                         }
                         break
                     }
@@ -436,10 +440,11 @@ pub fn check_prop_api_usage(name: str, work_dir: str) -> OracleCheck needs { std
             if !cand_included[ci] {
                 let mut_referenced = mg_has_use_module(combined, cand_stems[ci])
                 if !mut_referenced {
+                    let defined = mg_extract_top_fns(combined.clone())
                     let fns = cand_fns[ci].clone()
                     let fi: u64 = 0u64
                     while fi < fns.len() {
-                        if mg_has_call(combined, fns[fi]) {
+                        if !defined.contains(fns[fi]) && mg_has_call(combined, fns[fi]) {
                             mut_referenced = true
                             break
                         }

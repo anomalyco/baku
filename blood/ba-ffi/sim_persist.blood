@@ -575,17 +575,18 @@ priv fn sim_persist_snow_keyed_dir(snow: SnowSource) -> Option<str> needs { std.
     if snow.cache_dir is .Some(root0) {
         let root = root0.clone()
         if root.is_empty() { return .None }
-        // A cache_dir that already is a keyed/self-contained frame directory
-        // must not be re-keyed with a second nested hash folder.
+        let key = sim_persist_snow_key_hex(snow)
+        let strict_key = snow.spec is .Some(_)
+        // A cache_dir that already matches this source's key (or is an
+        // imported/non-solvable keyed frame directory) must not be nested twice.
         if path_file_name(root.clone()) is .Some(nm) {
-            if sim_persist_name_is_hex16(nm) {
+            if sim_persist_name_is_hex16(nm) && (!strict_key || nm == key) {
                 return .Some(sim_persist_collapse_dup_key(root, nm))
             }
         }
-        if sim_persist_dir_has_frames(root.clone(), true) {
+        if !strict_key && sim_persist_dir_has_frames(root.clone(), true) {
             return .Some(root)
         }
-        let key = sim_persist_snow_key_hex(snow)
         return .Some(path_join(root, key))
     }
     .None
@@ -596,7 +597,7 @@ priv fn sim_persist_liquid_keyed_dir(src: LiquidSource) -> Option<str> needs { s
         let root = root0.clone()
         if root.is_empty() { return .None }
         let key = sim_persist_liquid_key_hex(src)
-        let geo_keyed = src.spec is .Some(_) && !liquid_hash_is_zero(src.obstacle_geo_hash)
+        let geo_keyed = src.spec is .Some(_)
         if path_file_name(root.clone()) is .Some(nm) {
             if sim_persist_name_is_hex16(nm) && (!geo_keyed || nm == key) {
                 return .Some(sim_persist_collapse_dup_key(root, nm))

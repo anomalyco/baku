@@ -276,6 +276,9 @@ test "process_needle_matching_requires_path_component_boundaries" {
         assert !ock_field_matches_dir("OLDPWD=/tmp/ba-ev-1234-1", dir1)
         assert !ock_field_matches_dir("/tmp/ba-ev-1234-1 backup", dir1)
         assert !ock_field_matches_dir("--socket=/tmp/ba-ev-1234-1 backup/a.sock", dir1)
+        assert !ock_field_matches_dir("BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1/../ba-ev-1234-10", dir1)
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-1/sub/../../ba-ev-1234-10/a.sock", dir1)
+        assert ock_field_matches_dir("BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1/sub/../sockets/a.sock", dir1)
 
         // Empty and root needles never match anything.
         assert !ock_field_matches_dir("/tmp/ba-ev-1234-1", "")

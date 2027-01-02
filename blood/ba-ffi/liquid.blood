@@ -3019,6 +3019,7 @@ pub fn liquid_source_sync_obstacle_geometry(mut st: SceneState, li: u64) -> bool
             if changed_key || changed_geo || need_base {
                 if changed_key {
                     st.liquids[li].frames = Map.new<u32, CachedJetSurface>()
+                    st.overlay.dirty = true
                 }
                 st.liquids[li].base_config_hash = Option<[u8; 32]>.Some(base)
                 st.liquids[li].obstacle_geo_hash = g

@@ -8765,9 +8765,9 @@ priv fn lc_is_hex16(name: str) -> bool {
     true
 }
 
-priv fn lc_sim_source_dir(root: str, key: str) -> str {
+priv fn lc_sim_source_dir(root: str, key: str, strict_key: bool) -> str {
     match path_file_name(root.clone()) {
-        .Some(nm) => if lc_is_hex16(nm) { root.clone() } else { path_join(root, key) },
+        .Some(nm) => if lc_is_hex16(nm) && (!strict_key || nm == key) { root.clone() } else { path_join(root, key) },
         .None => path_join(root, key),
     }
 }
@@ -8784,9 +8784,10 @@ priv fn lc_build_persisted_sim_sources(scene: SceneState) -> Option<PersistedSim
         }
         let key = lc_sim_key16(snow_source_config_hash(snow))
         if i > std.u32.MAX.to_u64() { return .None }
+        let snow_strict = snow.spec is .Some(_)
         out.snow.push(PersistedSnowSource {
             index: i.to_u32(),
-            cache_dir: lc_sim_source_dir(root, key),
+            cache_dir: lc_sim_source_dir(root, key, snow_strict),
             fps: snow.config.fps,
             last_frame: snow.config.last_frame,
             show_powder_mesh: snow.look.show_powder_mesh != 0u32,
@@ -8808,9 +8809,10 @@ priv fn lc_build_persisted_sim_sources(scene: SceneState) -> Option<PersistedSim
         let key = lc_sim_key16(liq.config_hash)
         if i > std.u32.MAX.to_u64() { return .None }
         let fps = if std.f32.is_finite(liq.fps) && liq.fps >= 0.0f32 { liq.fps } else { 0.0f32 }
+        let liq_strict = liq.spec is .Some(_)
         out.liquids.push(PersistedLiquidSource {
             index: i.to_u32(),
-            cache_dir: lc_sim_source_dir(root, key),
+            cache_dir: lc_sim_source_dir(root, key, liq_strict),
             fps: fps,
             body_material: lc_sim_material_name(scene, liq.material, "Liquid.Body".clone()),
             spray_material: lc_sim_material_name(scene, liq.spray_material, "Liquid.Spray".clone()),

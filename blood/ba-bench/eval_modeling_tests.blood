@@ -1288,6 +1288,14 @@ test "prop_api_scan_only_follows_reachable_sibling_modules" {
         let c_member = check_prop_api_usage("api", member_dir)
         assert !c_member.passed
 
+        // A local fn declaration/call in scene.blood must not pull in a same-named unused sibling.
+        let decl_dir = path_join(dir, "decl_ws")
+        fs_mkdir_all(decl_dir)?
+        emt_write_text(path_join(decl_dir, "scene.blood"), "use baku\npriv fn helper() {}\npub fn run(s: baku.Scene) {\n    helper()\n    let _ = s\n}\n")?
+        emt_write_text(path_join(decl_dir, "decoy_helper.blood"), emt_api_helper_text("helper"))?
+        let c_decl = check_prop_api_usage("api", decl_dir)
+        assert !c_decl.passed
+
         // Missing scene.blood fails rather than scanning unrelated files.
         let empty_dir = path_join(dir, "empty_ws")
         fs_mkdir_all(empty_dir)?

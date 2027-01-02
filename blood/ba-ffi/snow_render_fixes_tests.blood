@@ -822,6 +822,11 @@ test "snow coupling changes clear stale frames but preserve solid metadata senti
         assert st_off.snows[0u64].frame_meshes.is_empty()
         assert st_off.snows[0u64].frame_bytes.lookup(3u32) is .None
         assert st_off.snows[0u64].frame_bytes.lookup(4294967295u32) is .Some(_)
+        let hex_snow = st_off.snows[0u64].clone()
+        hex_snow.cache_dir = Option<str>.Some("/var/cache/0123456789abcdef")
+        let hex_sdir_opt = provide { std.sys.SystemFs } { sim_persist_snow_keyed_dir(hex_snow) }
+        let .Some(hex_sdir) = hex_sdir_opt else { assert false; scene_put(si2, bi2, move st_off); return }
+        assert hex_sdir != "/var/cache/0123456789abcdef"
         scene_put(si2, bi2, move st_off)
     }
 }

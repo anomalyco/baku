@@ -39,12 +39,17 @@ priv fn ock_vec_has_str(xs: [str], needle: str) -> bool {
     false
 }
 
-priv fn ock_path_within_dir(val: str, dir: str) -> bool {
+priv fn ock_path_within_dir(raw_val: str, raw_dir: str) -> bool {
+    if raw_val.is_empty() || raw_dir.is_empty() {
+        return false
+    }
+    let dir = path_norm(raw_dir)
+    let val = path_norm(raw_val)
     let dlen = dir.len()
     while dlen > 0u64 && (dir.byte(dlen - 1u64) == 47u8 || (std.os.windows() && dir.byte(dlen - 1u64) == 92u8)) {
         dlen = dlen - 1u64
     }
-    if dlen == 0u64 || val.len() < dlen {
+    if dlen == 0u64 || dir == "." || val.len() < dlen {
         return false
     }
     let k: u64 = 0u64
