@@ -147,6 +147,9 @@ pub struct SimMeshInstance {
     pub triangles: Vec<[u32; 3]>
     /// World matrix per frame (index 0 is frame 0).
     pub poses: Vec<Mat4>
+    /// Local vertex positions per frame when shape keys deform the mesh.
+    /// Empty for rigid meshes; same vertex count as positions every frame.
+    pub frame_positions: Vec<Vec<[f32; 3]>> = []
 }
 
 pub struct SceneRigidRequest {
@@ -180,6 +183,9 @@ pub struct SnowSceneSolveRequest {
     /// Per-liquid sampled obstacle geometry (parallel to `liquids`).
     pub liquid_obstacles: Vec<Vec<SimMeshInstance>>
     pub mesh_volume_count: u64
+    /// Effective snow-liquid coupling for this request (None when disabled or
+    /// no overlapping jet liquid was paired).
+    pub coupling: Option<BaSnowLiquidCoupling> = .None
 }
 
 pub struct GarmentSolveRequest {
@@ -360,11 +366,18 @@ pub fn sim_mesh_instance(st: SceneState, id: u32, frames: u32) -> SimMeshInstanc
         }
         poses.push(m)
     }
+    let frame_positions = Vec.new<Vec<[f32; 3]>>()
+    if !mesh.shape_keys.is_empty() {
+        for f in 0u32..n {
+            frame_positions.push(film_shape_key_positions_at(st, mesh, f)?)
+        }
+    }
     SimMeshInstance {
         id: id
         positions: mesh.positions.clone()
         triangles: tris
         poses: poses
+        frame_positions: frame_positions
     }
 }
 

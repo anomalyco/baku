@@ -1265,12 +1265,14 @@ priv fn passes_render_exr_inner(
     flags: u32,
     need_depth: u32,
     out_path: str,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process, FfiOs, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, FfiOs, CoreBackend, RenderBackend, MediaBackend, SimFrameSvc } fails { FfiError } {
     if frame > 2147483647u32 {
         fail err_invalid("frame outside scene range")
     }
+    let _ = engine_ensure_sim_frames(mut st, [frame])?
     let snapshot = st.clone()
     snapshot.frame_current = frame.to_i32()
+    film_materialize_sim_overlays(mut snapshot, frame)?
     if preview is .Some(preset) {
         let dev = match preview_dev {
             .Some(d) => d,
@@ -1474,7 +1476,7 @@ priv fn passes_render_exr_entry(
     denoise: u32,
     transparent_film: u32,
     path: u64,
-) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend, SimFrameSvc } fails { FfiError } {
     if denoise > 1u32 || transparent_film > 1u32 {
         fail err_invalid("denoise and transparent_film must be 0 or 1")
     }
@@ -1555,7 +1557,7 @@ pub fn impl_ba_scene_bake(p0: u64, p1: u64, device: u64, frame: u32, mesh: u32, 
     }
 }
 
-pub fn impl_ba_scene_render_aovs(p0: u64, p1: u64, device: u64, frame: u32, passes: u64, out: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+pub fn impl_ba_scene_render_aovs(p0: u64, p1: u64, device: u64, frame: u32, passes: u64, out: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend, SimFrameSvc } fails { FfiError } {
     passes_render_exr_entry(p0, p1, device, frame, passes, 0u32, 0u32, out)?
 }
 
@@ -1761,7 +1763,7 @@ pub fn impl_ba_image_apply_glare(in_path: u64, cfg: u64, out_path: u64) needs { 
     MediaBackend.save_image_ex(out_img, output, fmt, 0u32)?
 }
 
-pub fn impl_ba_scene_render_exr(scene: u64, film: u64, device: u64, frame: u32, passes: u64, denoise: u32, transparent_film: u32, path: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+pub fn impl_ba_scene_render_exr(scene: u64, film: u64, device: u64, frame: u32, passes: u64, denoise: u32, transparent_film: u32, path: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend, SimFrameSvc } fails { FfiError } {
     passes_render_exr_entry(scene, film, device, frame, passes, denoise, transparent_film, path)?
 }
 

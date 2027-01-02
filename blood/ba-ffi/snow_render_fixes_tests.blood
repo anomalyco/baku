@@ -4,6 +4,10 @@
 // pre-save .bsnow cache persistence.
 namespace ba_ffi
 
+priv fn srf_bits_eq(a: f32, b: f32) -> bool {
+    std.f32.to_bits(a) == std.f32.to_bits(b)
+}
+
 priv fn srf_snow_material() -> BaSnowMaterial {
     BaSnowMaterial {
         density: 260.0f32, youngs: 1.0e5f32, poisson: 0.22f32, stiffening: 3.0f32,
@@ -620,5 +624,268 @@ test "save persists solved before save snow frames and flags into blendcache" {
             .None => "",
         }
         assert overlay_dir == expected_top
+    }
+}
+
+priv fn srf_liquid_domain_bounds(min: [f32; 3], max: [f32; 3]) -> BaLiquidDomain {
+    BaLiquidDomain {
+        min: min,
+        max: max,
+        grid: [16u32, 16u32, 16u32],
+        fps: 24.0f32,
+        particles_per_cell: 8u32,
+        jitter: 0.5f32,
+        rate: 0.0f32,
+        weber: 20.0f32,
+        eject: 0.1f32,
+        custom_adhesion: 0u32,
+        adhesion_strength: 0.0f32,
+        contact_angle_deg: 30.0f32,
+        wall_friction: 0.5f32,
+        yield_stress: 0.0f32,
+        detach_velocity: 1.0f32,
+        band_voxels: 2.0f32,
+        pin_noise: 0.2f32,
+        custom_splash: 0u32,
+        splash_enabled: 1u32,
+        velocity_threshold: 2.5f32,
+        crest_threshold: 0.35f32,
+        radius_min_m: 0.0002f32,
+        radius_max_m: 0.002f32,
+        lifetime_s: 1.5f32,
+        air_drag: 0.45f32,
+        max_particles: 0u32,
+        max_whitewater: 0u32,
+        viscosity: -1.0f32,
+        surface_tension: -1.0f32,
+    }
+}
+
+priv fn srf_add_jet_liquid_bounds(mut s: SceneState, id: u32, min: [f32; 3], max: [f32; 3], hash_byte: u8) {
+    let spec = LiquidSpec {
+        domain: Option<BaLiquidDomain>.Some(srf_liquid_domain_bounds(min, max)),
+        jet: Option<BaJet>.None,
+        rain: Option<BaRain>.None,
+        weather: Option<BaWeather>.None,
+        look: Option<BaLiquidLook>.None,
+        emitters: Vec.new<BaEmitter>(),
+        obstacles: Vec.new<BaObstacle>(),
+        window_keys: Vec.new<BaWindowKey>(),
+        nested_parent_dir: Option<str>.None,
+        nested_export_dir: Option<str>.None,
+        coupling: Option<BaSnowLiquidCoupling>.None,
+    }
+    let liq = LiquidSource {
+        id: id,
+        kind: "jet",
+        preset: "water",
+        material: 0u32,
+        spray_material: 0u32,
+        fps: 24.0f32,
+        fps_base: 1.0f32,
+        cache_dir: Option<str>.None,
+        config_hash: [hash_byte; 32],
+        options: BaLiquidOptions.standard(),
+        closing_iters: Option<u32>.None,
+        cull_interior_cavities: false,
+        frames: Map.new<u32, CachedJetSurface>(),
+        mixed: false,
+        has_foam: false,
+        spec: Option<LiquidSpec>.Some(spec),
+        options_v2: Option<BaLiquidOptionsV2>.None,
+    }
+    s.liquids.push(liq)
+}
+
+test "snow coupling pairs overlapping jet even when first jet does not overlap" {
+    let st = srf_snow_scene()
+    srf_add_jet_liquid_bounds(mut st, 11u32, [5.0f32, 5.0f32, -1.0f32], [6.0f32, 6.0f32, 1.0f32], 1u8)
+    srf_add_jet_liquid_bounds(mut st, 12u32, [-0.5f32, -0.5f32, -0.5f32], [0.5f32, 0.5f32, 0.5f32], 2u8)
+    let snow = st.snows[0u64].clone()
+    let req = snow_scene_request(st, snow)?
+    assert req.liquids.len() == 1u64
+    assert req.liquids[0u64].id == 12u32
+    assert req.liquid_obstacles.len() == 1u64
+    match req.coupling {
+        .Some(c) => {
+            assert c.enabled == 1u32
+            assert srf_bits_eq(c.momentum_transfer, 1.0f32)
+            assert srf_bits_eq(c.stain_color[0u64], -1.0f32)
+        },
+        .None => assert false,
+    }
+
+    let st_dis = srf_snow_scene()
+    srf_add_jet_liquid_bounds(mut st_dis, 11u32, [5.0f32, 5.0f32, -1.0f32], [6.0f32, 6.0f32, 1.0f32], 1u8)
+    srf_add_jet_liquid_bounds(mut st_dis, 12u32, [-0.5f32, -0.5f32, -0.5f32], [0.5f32, 0.5f32, 0.5f32], 2u8)
+    let dis = snow_liquid_coupling_default()
+    dis.enabled = 0u32
+    st_dis.couplings.push(SnowLiquidCoupling { spec: dis })
+    let snow_dis = st_dis.snows[0u64].clone()
+    let req_dis = snow_scene_request(st_dis, snow_dis)?
+    assert req_dis.liquids.len() == 0u64
+    assert req_dis.liquid_obstacles.len() == 0u64
+    assert req_dis.coupling is .None
+
+    let st_sync = srf_snow_scene()
+    srf_add_jet_liquid_bounds(mut st_sync, 11u32, [5.0f32, 5.0f32, -1.0f32], [6.0f32, 6.0f32, 1.0f32], 1u8)
+    srf_add_jet_liquid_bounds(mut st_sync, 12u32, [-0.5f32, -0.5f32, -0.5f32], [0.5f32, 0.5f32, 0.5f32], 2u8)
+    let h0 = st_sync.liquids[0u64].config_hash
+    let h1 = st_sync.liquids[1u64].config_hash
+    let changed = sim_persist_sync_coupled_keys(mut st_sync)
+    assert changed
+    assert bytes_eq(st_sync.liquids[0u64].config_hash, h0)
+    assert !bytes_eq(st_sync.liquids[1u64].config_hash, h1)
+    let sp_sync = match st_sync.snows[0u64].spec.clone() {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    assert bytes_eq(sp_sync.config_hash, st_sync.liquids[1u64].config_hash)
+}
+
+test "snow coupling changes clear stale frames but preserve solid metadata sentinel" {
+    let st = srf_snow_scene()
+    let meta = Vec.with_capacity<u8>(4u64)
+    meta.push(83u8)
+    meta.push(78u8)
+    meta.push(77u8)
+    meta.push(49u8)
+    st.snows[0u64].frame_bytes.insert(4294967295u32, meta.clone())
+    st.snows[0u64].frame_bytes.insert(1u32, Vec.filled<u8>(4u64, 7u8))
+    st.snows[0u64].frame_meshes.insert(1u32, srf_liquid_surface().liquid.clone())
+    let cleared = snow_clear_solved_frames(mut st, 0u64)
+    assert cleared
+    match st.snows[0u64].frame_bytes.lookup(4294967295u32) {
+        .Some(b) => assert bytes_eq(b.view_of(), meta.view_of()),
+        .None => assert false,
+    }
+    assert st.snows[0u64].frame_bytes.lookup(1u32) is .None
+    assert st.snows[0u64].frame_meshes.is_empty()
+
+    provide { std.Unsafe, FfiOs } {
+        let s = srf_snow_scene()
+        srf_add_liquid(mut s)
+        let meta2 = Vec.with_capacity<u8>(4u64)
+        meta2.push(83u8)
+        meta2.push(78u8)
+        meta2.push(77u8)
+        meta2.push(49u8)
+        s.snows[0u64].frame_bytes.insert(4294967295u32, meta2.clone())
+        s.snows[0u64].frame_bytes.insert(2u32, Vec.filled<u8>(4u64, 9u8))
+        s.snows[0u64].frame_meshes.insert(2u32, srf_liquid_surface().liquid.clone())
+        s.liquids[0u64].frames.insert(2u32, srf_liquid_surface())
+        let snow_hash0 = match s.snows[0u64].spec.clone() {
+            .Some(sp) => sp.config_hash,
+            .None => [0u8; 32],
+        }
+        let liq_hash0 = s.liquids[0u64].config_hash
+        let scene = scene_insert(move s, SCENE_TAG_DOCUMENT)?
+        defer srf_drop_scene(scene)
+        let cfg = FfiOs.alloc(56u64)
+        defer FfiOs.free(cfg)
+        let cpl = snow_liquid_coupling_default()
+        cpl.momentum_transfer = 0.5f32
+        write_BaSnowLiquidCoupling(cfg, cpl)?
+        impl_ba_scene_couple_snow_liquid(scene, cfg)?
+        let (si, bi, st_c) = scene_take(scene)?
+        let snow_hash1 = match st_c.snows[0u64].spec.clone() {
+            .Some(sp) => sp.config_hash,
+            .None => [0u8; 32],
+        }
+        assert !bytes_eq(snow_hash1, snow_hash0)
+        assert !bytes_eq(st_c.liquids[0u64].config_hash, liq_hash0)
+        assert st_c.liquids[0u64].frames.is_empty()
+        assert st_c.snows[0u64].frame_meshes.is_empty()
+        assert st_c.snows[0u64].frame_bytes.lookup(2u32) is .None
+        match st_c.snows[0u64].frame_bytes.lookup(4294967295u32) {
+            .Some(b) => assert bytes_eq(b.view_of(), meta2.view_of()),
+            .None => assert false,
+        }
+        scene_put(si, bi, move st_c)
+    }
+}
+
+test "snow spec coupling survives sim specs round trip" {
+    let st = srf_snow_scene()
+    let cpl = snow_liquid_coupling_default()
+    cpl.momentum_transfer = 0.5f32
+    cpl.wet_rate = 1.25f32
+    cpl.stain_color = [0.25f32, 0.5f32, 0.75f32]
+    let sp0 = match st.snows[0u64].spec.clone() {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    sp0.coupling = Option<BaSnowLiquidCoupling>.Some(cpl)
+    st.snows[0u64].spec = Option<SnowSpec>.Some(sp0)
+    let enc_opt = sim_specs_encode_scene(st)
+    let .Some(enc) = enc_opt else { assert false; return }
+    let st2 = srf_snow_scene()
+    st2.snows[0u64].spec = Option<SnowSpec>.None
+    sim_specs_apply_scene(mut st2, enc.view_of())
+    let sp2 = match st2.snows[0u64].spec.clone() {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    match sp2.coupling {
+        .Some(c) => {
+            assert c.enabled == 1u32
+            assert srf_bits_eq(c.momentum_transfer, 0.5f32)
+            assert srf_bits_eq(c.wet_rate, 1.25f32)
+            assert srf_bits_eq(c.stain_color[0u64], 0.25f32)
+            assert srf_bits_eq(c.stain_color[1u64], 0.5f32)
+            assert srf_bits_eq(c.stain_color[2u64], 0.75f32)
+        },
+        .None => assert false,
+    }
+}
+
+test "coupled snow replay skips intermediate cache writes" {
+    assert !snow_replay_intermediate_cache_enabled(true)
+    assert snow_replay_intermediate_cache_enabled(false)
+}
+
+test "scene render exr prepares and materializes simulation overlays" {
+    let tmp = provide { std.sys.SystemEnv } { host_temp_dir() }
+    let id = provide { FfiOs } { FfiOs.next_id() }
+    let root = path_join(tmp, "wt-snow-render-exr-${id}")
+    let env = std.sys.EnvMap.empty()
+    env = std.sys.EnvMap.set(move env, "HOME", root.clone())?
+    env = std.sys.EnvMap.set(move env, "PWD", root.clone())?
+    env = std.sys.EnvMap.set(move env, "TMPDIR", root.clone())?
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.Env.Fixed(move env), std.sys.SystemProcess, FfiOs, CoreBackend.Standalone, MediaBackend.Standalone, RenderBackend = srf_mock_render, SimFrameSvc = srf_mock_sim } {
+        let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(root.clone())
+        let _ = mk
+        let s = srf_snow_scene()
+        srf_add_liquid(mut s)
+        s.snows[0u64].cache_dir = Option<str>.Some(path_join(root.clone(), "snow"))
+        s.liquids[0u64].cache_dir = Option<str>.Some(path_join(root.clone(), "liquid"))
+        let prev = FfiOs.preview_swap(preview_preset_tag(Option<PreviewPreset>.Some(.Workbench)))
+        defer { let _ = FfiOs.preview_swap(prev) }
+        let scene = scene_insert(move s, SCENE_TAG_DOCUMENT)?
+        defer srf_drop_scene(scene)
+        let film_ptr = FfiOs.alloc(64u64)
+        defer FfiOs.free(film_ptr)
+        write_BaFilm(film_ptr, BaFilm {
+            width: 8u32,
+            height: 8u32,
+            samples: 1u32,
+            columns: 0u32,
+            shutter: 0.0f32,
+        })?
+        let dev = srf_alloc_cstr("AUTO")
+        defer FfiOs.free(dev)
+        let pass_cstr = srf_alloc_cstr("clay")
+        defer FfiOs.free(pass_cstr)
+        let png_path = path_join(root.clone(), "frame_01.png")
+        let png = srf_alloc_cstr(png_path.clone())
+        defer FfiOs.free(png)
+        impl_ba_scene_render_exr(scene, film_ptr, dev, 1u32, pass_cstr, 0u32, 0u32, png)?
+        let exists: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(png_path.clone())
+        let png_ok = match exists { .Ok(v) => v, .Err(_) => false }
+        assert png_ok
+        let (si, sb, st) = scene_take(scene)?
+        assert st.snows[0u64].frame_bytes.lookup(1u32) is .Some(_)
+        assert st.liquids[0u64].frames.lookup(1u32) is .Some(_)
+        scene_put(si, sb, move st)
     }
 }

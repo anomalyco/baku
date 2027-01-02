@@ -961,6 +961,42 @@ priv fn film_restore_shape_basis(mut st: SceneState) {
     }
 }
 
+/// Evaluate just one mesh's shape-key deformation at a frame without cloning
+/// or mutating the scene. Mirrors film_apply_shape_keys exactly.
+pub fn film_shape_key_positions_at(st: SceneState, mesh: MeshData, frame: u32) -> Vec<[f32; 3]> fails { FfiError } {
+    if mesh.shape_keys.is_empty() { return mesh.positions.clone() }
+    let basis = match film_sk_basis_get(st, mesh.id) {
+        .Some(b) => b,
+        .None => mesh.positions.clone(),
+    }
+    if basis.len() != mesh.positions.len() {
+        fail err_invalid("mesh shape key basis topology mismatch on mesh ${mesh.id}")
+    }
+    let out = basis.clone()
+    for ki in 0u64..mesh.shape_keys.len() {
+        let k = mesh.shape_keys[ki]
+        if k.positions.len() != basis.len() {
+            fail err_invalid("mesh shape key ${ki} topology mismatch on mesh ${mesh.id}")
+        }
+        let w = if k.keys.is_empty() {
+            k.weight
+        } else {
+            film_pairs1_eval(k.keys.view_of(), frame, BA_INTERP_LINEAR)
+        }
+        if !std.f32.is_finite(w) || w == 0.0f32 { continue }
+        for v in 0u64..out.len() {
+            let b = basis[v]
+            let t = k.positions[v]
+            out[v] = [
+                out[v][0u64] + (t[0u64] - b[0u64]) * w,
+                out[v][1u64] + (t[1u64] - b[1u64]) * w,
+                out[v][2u64] + (t[2u64] - b[2u64]) * w,
+            ]
+        }
+    }
+    out
+}
+
 priv fn film_eval_scene_at(mut st: SceneState, frame: u32) fails { FfiError } {
     film_apply_shape_keys(mut st, frame)?
     let locals = Vec.with_capacity<Transform>(st.objects.len())
@@ -1970,6 +2006,20 @@ priv fn film_draw_tile_label(
     }
 }
 
+/// Materialize solved fluid and snow simulation overlays onto a render
+/// snapshot. Shared by still/multi-frame film rendering and EXR/AOV passes.
+pub fn film_materialize_sim_overlays(mut snap: SceneState, frame: u32) needs { std.sys.Fs } fails { FfiError } {
+    if !snap.liquids.is_empty() {
+        match engine_materialize_overlay_classified(mut snap, frame) {
+            .Ok(_) => {},
+            .Err((_kind, msg)) => fail err_engine("failed to materialize Blood fluid overlay at frame ${frame}: ${msg}"),
+        }
+    }
+    if !snap.snows.is_empty() {
+        let _ = engine_materialize_snow_overlay(mut snap, frame)?
+    }
+}
+
 priv fn film_scene_render_inner(
     mut st: SceneState,
     scene_handle: u64,
@@ -2026,15 +2076,7 @@ priv fn film_scene_render_inner(
         film_eval_scene_at(mut snap, frame)?
         film_restore_shape_basis(mut snap)
         snap.frame_current = frame.to_i32()
-        if !snap.liquids.is_empty() {
-            match engine_materialize_overlay_classified(mut snap, frame) {
-                .Ok(_) => {},
-                .Err((_kind, msg)) => fail err_engine("failed to materialize Blood fluid overlay at frame ${frame}: ${msg}"),
-            }
-        }
-        if !snap.snows.is_empty() {
-            let _ = engine_materialize_snow_overlay(mut snap, frame)?
-        }
+        film_materialize_sim_overlays(mut snap, frame)?
         if cfg.shutter > 0.0f32 {
             film_cam_shutter_set(mut snap, cfg.shutter)
             let ci = film_main_camera_idx(mut snap)?

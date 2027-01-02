@@ -741,7 +741,17 @@ priv fn sim_persist_flush_snow_frames(mut s: SceneState, si: u64) -> bool needs 
 
 // ---- Auto cache dirs and persistence pipeline ----
 
-priv fn sim_persist_assign_auto_cache_dirs(mut s: SceneState, auto_root: str) -> bool {
+priv fn sim_persist_assign_auto_cache_dirs(mut s: SceneState, auto_root: str) -> bool fails { FfiError } {
+    let geom_changed = false
+    for i in 0u64..s.liquids.len() {
+        if s.liquids[i].kind != "jet" { continue }
+        if liquid_source_sync_obstacle_geometry(mut s, i)? {
+            geom_changed = true
+        }
+    }
+    if geom_changed {
+        s.edited = true
+    }
     for i in 0u64..s.snows.len() {
         let need = match s.snows[i].cache_dir {
             .Some(d) => d.is_empty(),
@@ -763,7 +773,7 @@ priv fn sim_persist_assign_auto_cache_dirs(mut s: SceneState, auto_root: str) ->
             s.liquids[i].cache_dir = .Some(liquid_root.clone())
         }
     }
-    coupled
+    coupled || geom_changed
 }
 
 priv fn sim_persist_is_auto_snow(snow: SnowSource, auto_root: str) -> bool {
@@ -791,7 +801,7 @@ priv fn sim_persist_persist_inner(
         write_persisted_sim_sources(mut s, PersistedSimSources.new())?
         return
     }
-    let _ = sim_persist_assign_auto_cache_dirs(mut s, auto_root)
+    let _ = sim_persist_assign_auto_cache_dirs(mut s, auto_root)?
     let out = PersistedSimSources.new()
     for i in 0u64..s.snows.len() {
         let _ = sim_persist_flush_snow_frames(mut s, i)?
@@ -857,7 +867,7 @@ priv fn sim_persist_persist_for_save(
     }
     let auto_root = sim_persist_resolve_auto_root(s)
     let cwd = sim_persist_current_dir_env()
-    let _ = sim_persist_assign_auto_cache_dirs(mut s, auto_root)
+    let _ = sim_persist_assign_auto_cache_dirs(mut s, auto_root)?
     let snow_auto = Vec.new<bool>()
     for i in 0u64..s.snows.len() {
         snow_auto.push(sim_persist_is_auto_snow(s.snows[i], auto_root))
@@ -996,20 +1006,7 @@ priv fn sim_persist_fluid_frame_name(frame: u32) -> str {
 }
 
 priv fn sim_persist_default_coupling() -> BaSnowLiquidCoupling {
-    BaSnowLiquidCoupling {
-        enabled: 1u32
-        momentum_transfer: 0.0f32
-        wet_rate: 0.0f32
-        melt_rate: 0.0f32
-        porosity_drag: 0.0f32
-        stain_absorption: 0.0f32
-        stain_wicking: 0.0f32
-        stain_color: [0.0f32, 0.0f32, 0.0f32]
-        solid_threshold: 0.0f32
-        liquid_temp_c: 0.0f32
-        snow_temp_c: 0.0f32
-        thermal_conductance: 0.0f32
-    }
+    snow_liquid_coupling_default()
 }
 
 priv fn sim_persist_couple_hash(liq_hash: [u8; 32], snow_hash: [u8; 32], cfg: BaSnowLiquidCoupling) -> [u8; 32] {
@@ -1044,6 +1041,57 @@ priv fn sim_persist_bounds_overlap(
         if a_max[axis] < b_min[axis] || b_max[axis] < a_min[axis] { return false }
     }
     true
+}
+
+pub fn sim_persist_liquid_overlaps_bounds(
+    s_min: [f32; 3],
+    s_max: [f32; 3],
+    liq: LiquidSource,
+) -> bool {
+    if liq.kind != "jet" { return false }
+    let domain_opt: Option<BaLiquidDomain> = match liq.spec.clone() {
+        .Some(sp) => sp.domain,
+        .None => Option<BaLiquidDomain>.None,
+    }
+    match domain_opt {
+        .Some(d) => sim_persist_bounds_overlap(s_min, s_max, d.min, d.max),
+        .None => false,
+    }
+}
+
+/// Match the first unclaimed overlapping jet liquid for snow source si.
+pub fn sim_persist_match_snow_liquid_for(s: SceneState, si: u64, claimed: Vec<u64>) -> Option<u64> {
+    if si >= s.snows.len() { return Option<u64>.None }
+    let s_min = s.snows[si].config.min
+    let s_max = s.snows[si].config.max
+    let li: u64 = 0u64
+    let matched: Option<u64> = Option<u64>.None
+    while li < s.liquids.len() && matched is .None {
+        if s.liquids[li].kind == "jet" && !claimed.contains(li) {
+            if sim_persist_liquid_overlaps_bounds(s_min, s_max, s.liquids[li].clone()) {
+                matched = Option<u64>.Some(li)
+            }
+        }
+        li += 1u64
+    }
+    matched
+}
+
+/// Shared pairing used by snow solving: reproduces sequential first-unclaimed
+/// overlap matching for a snow source identified by its id/index.
+pub fn sim_persist_snow_liquid_index(s: SceneState, snow_id: u32) -> Option<u64> {
+    let claimed = Vec.new<u64>()
+    for si in 0u64..s.snows.len() {
+        let matched = sim_persist_match_snow_liquid_for(s, si, claimed.clone())
+        if s.snows[si].id == snow_id {
+            return matched
+        }
+        match matched {
+            .Some(mi) => claimed.push(mi),
+            .None => {},
+        }
+    }
+    Option<u64>.None
 }
 
 pub fn sim_persist_has_coupled_overlap(s: SceneState) -> bool {
@@ -1084,26 +1132,8 @@ pub fn sim_persist_sync_coupled_keys(mut s: SceneState) -> bool {
     let changed = false
     let claimed = Vec.new<u64>()
     for si in 0u64..s.snows.len() {
-        let s_min = s.snows[si].config.min
-        let s_max = s.snows[si].config.max
         let s_hash = snow_source_config_hash(s.snows[si])
-        let li: u64 = 0u64
-        let matched: Option<u64> = .None
-        while li < s.liquids.len() && matched is .None {
-            if s.liquids[li].kind == "jet" && !claimed.contains(li) {
-                let domain_opt: Option<BaLiquidDomain> = match s.liquids[li].spec.clone() {
-                    .Some(sp) => sp.domain,
-                    .None => Option<BaLiquidDomain>.None,
-                }
-                match domain_opt {
-                    .Some(d) => if sim_persist_bounds_overlap(s_min, s_max, d.min, d.max) {
-                        matched = .Some(li)
-                    },
-                    .None => {},
-                }
-            }
-            li += 1u64
-        }
+        let matched = sim_persist_match_snow_liquid_for(s, si, claimed.clone())
         let .Some(mi) = matched else { continue }
         claimed.push(mi)
         if s.snows[si].cache_dir is .Some(sd0) {
@@ -1124,12 +1154,30 @@ pub fn sim_persist_sync_coupled_keys(mut s: SceneState) -> bool {
                 }
             }
         }
-        let l_hash = s.liquids[mi].config_hash
+        let liq_cur = s.liquids[mi].clone()
+        let l_hash = liq_cur.config_hash
         if sim_persist_same_coupled_key8(l_hash, s_hash) {
             continue
         }
-        let ch = sim_persist_couple_hash(l_hash, s_hash, cfg)
-        s.liquids[mi].config_hash = ch
+        let geo_active = !liquid_hash_is_zero(liq_cur.obstacle_geo_hash)
+            && liq_cur.base_config_hash is .Some(_)
+        let l_base = match liq_cur.base_config_hash {
+            .Some(b) => b,
+            .None => l_hash,
+        }
+        let ch_base = sim_persist_couple_hash(l_base, s_hash, cfg)
+        let ch = if geo_active {
+            liquid_geometry_mix_hash(ch_base, liq_cur.obstacle_geo_hash)
+        } else {
+            ch_base
+        }
+        if geo_active {
+            s.liquids[mi].base_config_hash = Option<[u8; 32]>.Some(ch_base)
+        }
+        if s.liquids[mi].config_hash != ch {
+            s.liquids[mi].config_hash = ch
+            s.liquids[mi].frames = Map.new<u32, CachedJetSurface>()
+        }
         match s.snows[si].spec.clone() {
             .Some(sp0) => {
                 let sp = sp0.clone()
@@ -1146,9 +1194,12 @@ pub fn sim_persist_sync_coupled_keys(mut s: SceneState) -> bool {
                     wind: .None
                     fall: .None
                     powder: .None
-                    coupling: .None
+                    coupling: .Some(cfg)
                 })
             },
+        }
+        if ch != s_hash {
+            let _ = snow_clear_solved_frames(mut s, si)
         }
         changed = true
     }
@@ -1166,7 +1217,7 @@ pub fn engine_ensure_sim_frames(
     if s.snows.is_empty() && s.liquids.is_empty() { return false }
     let changed = false
     let auto_root = sim_persist_resolve_auto_root(s)
-    if sim_persist_assign_auto_cache_dirs(mut s, auto_root) {
+    if sim_persist_assign_auto_cache_dirs(mut s, auto_root)? {
         changed = true
     }
     let ordered = Vec.with_capacity<u32>(frames.len())
@@ -2427,6 +2478,44 @@ priv fn sim_specs_read_snow_spec(mut r: BinReader, data: [u8], what: str) -> Sno
     }
 }
 
+priv fn sim_specs_push_coupling(mut b: std.bytes.Bytes, c: BaSnowLiquidCoupling) {
+    b.push_u32_le(c.enabled)
+    bin_push_f32(mut b, c.momentum_transfer)
+    bin_push_f32(mut b, c.wet_rate)
+    bin_push_f32(mut b, c.melt_rate)
+    bin_push_f32(mut b, c.porosity_drag)
+    bin_push_f32(mut b, c.stain_absorption)
+    bin_push_f32(mut b, c.stain_wicking)
+    bin_push_f32(mut b, c.stain_color[0u64])
+    bin_push_f32(mut b, c.stain_color[1u64])
+    bin_push_f32(mut b, c.stain_color[2u64])
+    bin_push_f32(mut b, c.solid_threshold)
+    bin_push_f32(mut b, c.liquid_temp_c)
+    bin_push_f32(mut b, c.snow_temp_c)
+    bin_push_f32(mut b, c.thermal_conductance)
+}
+
+priv fn sim_specs_read_coupling(mut r: BinReader, data: [u8], what: str) -> BaSnowLiquidCoupling fails { FfiError } {
+    BaSnowLiquidCoupling {
+        enabled: r.read_u32(data, what)?,
+        momentum_transfer: r.read_f32(data, what)?,
+        wet_rate: r.read_f32(data, what)?,
+        melt_rate: r.read_f32(data, what)?,
+        porosity_drag: r.read_f32(data, what)?,
+        stain_absorption: r.read_f32(data, what)?,
+        stain_wicking: r.read_f32(data, what)?,
+        stain_color: [
+            r.read_f32(data, what)?,
+            r.read_f32(data, what)?,
+            r.read_f32(data, what)?,
+        ],
+        solid_threshold: r.read_f32(data, what)?,
+        liquid_temp_c: r.read_f32(data, what)?,
+        snow_temp_c: r.read_f32(data, what)?,
+        thermal_conductance: r.read_f32(data, what)?,
+    }
+}
+
 priv fn sim_specs_encode_scene_fail(s: SceneState) -> Vec<u8> fails { FfiError } {
     let b = std.bytes.Bytes.new()
     b.push_str(sim_specs_MAGIC_V2)
@@ -2455,6 +2544,56 @@ priv fn sim_specs_encode_scene_fail(s: SceneState) -> Vec<u8> fails { FfiError }
                 sim_specs_push_snow_spec(mut b, sp)?
             },
             .None => sim_specs_push_opt_u8(mut b, false),
+        }
+    }
+    let any_cpl = false
+    for i in 0u64..s.liquids.len() {
+        match s.liquids[i].spec {
+            .Some(sp) => match sp.coupling {
+                .Some(_) => any_cpl = true,
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    for i in 0u64..s.snows.len() {
+        match s.snows[i].spec {
+            .Some(sp) => match sp.coupling {
+                .Some(_) => any_cpl = true,
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    if any_cpl {
+        b.push_str("BCPL1")
+        sim_persist_push_u32_checked(mut b, s.liquids.len(), "spec liquid coupling flags")?
+        for i in 0u64..s.liquids.len() {
+            let c_opt = match s.liquids[i].spec.clone() {
+                .Some(sp) => sp.coupling,
+                .None => Option<BaSnowLiquidCoupling>.None,
+            }
+            match c_opt {
+                .Some(c) => {
+                    sim_specs_push_opt_u8(mut b, true)
+                    sim_specs_push_coupling(mut b, c)
+                },
+                .None => sim_specs_push_opt_u8(mut b, false),
+            }
+        }
+        sim_persist_push_u32_checked(mut b, s.snows.len(), "spec snow coupling flags")?
+        for i in 0u64..s.snows.len() {
+            let c_opt = match s.snows[i].spec.clone() {
+                .Some(sp) => sp.coupling,
+                .None => Option<BaSnowLiquidCoupling>.None,
+            }
+            match c_opt {
+                .Some(c) => {
+                    sim_specs_push_opt_u8(mut b, true)
+                    sim_specs_push_coupling(mut b, c)
+                },
+                .None => sim_specs_push_opt_u8(mut b, false),
+            }
         }
     }
     std.bytes.Bytes.into_vec(move b)
@@ -2521,12 +2660,57 @@ priv fn sim_specs_apply_scene_fail(mut s: SceneState, bytes: [u8]) -> () fails {
             }
         }
     }
+    let pending_liq_cpl = Vec.new<(u64, BaSnowLiquidCoupling)>()
+    let pending_snow_cpl = Vec.new<(u64, BaSnowLiquidCoupling)>()
+    if r.remaining(body) > 0u64 {
+        if r.remaining(body) < 5u64 {
+            fail err_invalid("truncated simulation spec coupling extension")
+        }
+        let m0 = r.read_u8(body, "spec coupling magic")?
+        let m1 = r.read_u8(body, "spec coupling magic")?
+        let m2 = r.read_u8(body, "spec coupling magic")?
+        let m3 = r.read_u8(body, "spec coupling magic")?
+        let m4 = r.read_u8(body, "spec coupling magic")?
+        if m0 != 66u8 || m1 != 67u8 || m2 != 80u8 || m3 != 76u8 || m4 != 49u8 {
+            fail err_invalid("trailing bytes in simulation spec")
+        }
+        let lc = r.read_u32(body, "spec liquid couplings")?.to_u64()
+        for i in 0u64..lc {
+            let has = r.read_u8(body, "spec liquid coupling flag")?
+            if has != 0u8 {
+                let c = sim_specs_read_coupling(mut r, body, "spec liquid coupling")?
+                pending_liq_cpl.push((i, c))
+            }
+        }
+        let sc = r.read_u32(body, "spec snow couplings")?.to_u64()
+        for i in 0u64..sc {
+            let has = r.read_u8(body, "spec snow coupling flag")?
+            if has != 0u8 {
+                let c = sim_specs_read_coupling(mut r, body, "spec snow coupling")?
+                pending_snow_cpl.push((i, c))
+            }
+        }
+    }
     if r.pos != body.len() {
         fail err_invalid("trailing bytes in simulation spec")
     }
     for pair in pending_liq {
         let idx = pair.0
         let sp = pair.1.clone()
+        for cp in pending_liq_cpl.clone() {
+            if cp.0 == idx {
+                sp.coupling = Option<BaSnowLiquidCoupling>.Some(cp.1)
+            }
+        }
+        if sp.coupling is .None {
+            match s.liquids[idx].spec.clone() {
+                .Some(old_sp) => match old_sp.coupling {
+                    .Some(c) => sp.coupling = Option<BaSnowLiquidCoupling>.Some(c),
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
         s.liquids[idx].spec = .Some(sp)
     }
     for pair in pending_v2 {
@@ -2537,6 +2721,20 @@ priv fn sim_specs_apply_scene_fail(mut s: SceneState, bytes: [u8]) -> () fails {
     for pair in pending_snow {
         let idx = pair.0
         let sp = pair.1.clone()
+        for cp in pending_snow_cpl.clone() {
+            if cp.0 == idx {
+                sp.coupling = Option<BaSnowLiquidCoupling>.Some(cp.1)
+            }
+        }
+        if sp.coupling is .None {
+            match s.snows[idx].spec.clone() {
+                .Some(old_sp) => match old_sp.coupling {
+                    .Some(c) => sp.coupling = Option<BaSnowLiquidCoupling>.Some(c),
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
         s.snows[idx].spec = .Some(sp)
     }
 }

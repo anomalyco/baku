@@ -2535,6 +2535,31 @@ priv fn snow_compute_legacy_hash(c: BaSnowConfig, m: BaSnowMaterial, look: BaSno
     h.finish()
 }
 
+/// Clear every solved snow frame while preserving the reserved solid metadata
+/// entry stored at frame 4294967295.
+pub fn snow_clear_solved_frames(mut st: SceneState, si: u64) -> bool {
+    if si >= st.snows.len() { return false }
+    let src = st.snows[si].clone()
+    let meta_opt: Option<Vec<u8>> = match src.frame_bytes.lookup(4294967295u32) {
+        .Some(b) => .Some(b.clone()),
+        .None => .None,
+    }
+    let had = !src.frame_meshes.is_empty()
+    let had_bytes = false
+    for e in src.frame_bytes.clone().into_entries() {
+        if e.0 != 4294967295u32 && !e.1.is_empty() {
+            had_bytes = true
+        }
+    }
+    st.snows[si].frame_meshes = Map.new<u32, FluidMesh>()
+    st.snows[si].frame_bytes = Map.new<u32, Vec<u8>>()
+    match meta_opt {
+        .Some(m) => st.snows[si].frame_bytes.insert(4294967295u32, m),
+        .None => {},
+    }
+    had || had_bytes
+}
+
 pub fn snow_source_config_hash(source: SnowSource) -> [u8; 32] {
     match source.spec {
         .Some(spec) => spec.config_hash,
@@ -3065,6 +3090,7 @@ pub fn snow_scene_request(st: SceneState, src: SnowSource) -> SnowSceneSolveRequ
     let mesh_volume_count: u64 = 0u64
     let liquids = Vec.new<LiquidSource>()
     let liquid_obstacles = Vec.new<Vec<SimMeshInstance>>()
+    let req_coupling_opt = Option<BaSnowLiquidCoupling>.None
     match src.spec.clone() {
         .Some(sp) => {
             let nframes = if src.config.last_frame == std.u32.MAX {
@@ -3127,18 +3153,18 @@ pub fn snow_scene_request(st: SceneState, src: SnowSource) -> SnowSceneSolveRequ
                     volume_meshes.push(snow_empty_mesh(v.id))
                 }
             }
-            match sp.coupling {
-                .Some(c) => {
-                    if c.enabled != 0u32 {
-                        for li_i in 0u64..st.liquids.len() {
-                            let liq = st.liquids[li_i].clone()
-                            let lreq = liquid_scene_request(st, liq.clone())?
-                            liquids.push(liq)
-                            liquid_obstacles.push(lreq.obstacles)
-                        }
-                    }
-                },
-                .None => {},
+            let eff = snow_effective_liquid_coupling(st, src.clone())
+            if eff.enabled != 0u32 {
+                match sim_persist_snow_liquid_index(st, src.id) {
+                    .Some(li_i) => {
+                        let liq = st.liquids[li_i].clone()
+                        let lreq = liquid_scene_request(st, liq.clone())?
+                        liquids.push(liq)
+                        liquid_obstacles.push(lreq.obstacles)
+                        req_coupling_opt = Option<BaSnowLiquidCoupling>.Some(eff)
+                    },
+                    .None => {},
+                }
             }
         },
         .None => {},
@@ -3153,6 +3179,7 @@ pub fn snow_scene_request(st: SceneState, src: SnowSource) -> SnowSceneSolveRequ
         liquids: liquids
         liquid_obstacles: liquid_obstacles
         mesh_volume_count: mesh_volume_count
+        coupling: req_coupling_opt
     }
 }
 

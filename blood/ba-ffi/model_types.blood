@@ -733,6 +733,11 @@ pub struct LiquidSource {
     pub has_foam: bool
     pub spec: Option<LiquidSpec> = .None
     pub options_v2: Option<BaLiquidOptionsV2> = .None
+    /// Base cache hash before scene-backed collider geometry is mixed in.
+    pub base_config_hash: Option<[u8; 32]> = .None
+    /// Digest of the scene-backed collider geometry currently mixed into
+    /// config_hash (all zeros when no scene-backed collider is present).
+    pub obstacle_geo_hash: [u8; 32] = [0u8; 32]
 }
 
 pub struct LiquidSpec {

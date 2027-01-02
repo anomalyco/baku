@@ -1034,13 +1034,21 @@ priv fn ls_mesh_surface(inst: SimMeshInstance, holds: bool) -> ba_snow_gpu.Surfa
 }
 
 priv fn ls_liquid_static_mesh(geo: SimMeshInstance) -> ba_fluid_gpu.collider.TriangleMeshData fails { FfiError } {
-    if geo.positions.is_empty() || geo.triangles.is_empty() {
+    let local = if geo.frame_positions.len() > 0u64 {
+        if geo.frame_positions[0u64].len() != geo.positions.len() {
+            fail err_invalid("fluid mesh collider frame topology mismatch")
+        }
+        geo.frame_positions[0u64].clone()
+    } else {
+        geo.positions.clone()
+    }
+    if local.is_empty() || geo.triangles.is_empty() {
         fail err_invalid("fluid mesh collider is empty at frame 0")
     }
     let m = if geo.poses.len() > 0u64 { geo.poses[0u64] } else { Mat4.identity() }
     let flip = ls_mat3_det(m) < 0.0f32
-    let verts = Vec.with_capacity<[f32; 3]>(geo.positions.len())
-    for p in geo.positions.clone() {
+    let verts = Vec.with_capacity<[f32; 3]>(local.len())
+    for p in local {
         let w = m.transform_point(Vec3.from_arr(p))
         verts.push(w.to_arr())
     }
@@ -1062,6 +1070,17 @@ priv fn ls_liquid_deforming_mesh(geo: SimMeshInstance) -> ba_fluid_gpu.collider.
     if geo.poses.is_empty() {
         fail err_invalid("deforming fluid collider mesh has no frame snapshots")
     }
+    if geo.frame_positions.len() > 0u64 && geo.frame_positions.len() != geo.poses.len() {
+        fail err_invalid("deforming fluid collider frame_positions count does not match poses")
+    }
+    let use_frame_positions = geo.frame_positions.len() == geo.poses.len() && geo.frame_positions.len() > 0u64
+    if use_frame_positions {
+        for fi in 0u64..geo.frame_positions.len() {
+            if geo.frame_positions[fi].len() != geo.positions.len() {
+                fail err_invalid("deforming fluid collider frame topology mismatch")
+            }
+        }
+    }
     let base = geo.poses[0u64]
     let flip = ls_mat3_det(base) < 0.0f32
     let tris = Vec.with_capacity<[u32; 3]>(geo.triangles.len())
@@ -1072,13 +1091,12 @@ priv fn ls_liquid_deforming_mesh(geo: SimMeshInstance) -> ba_fluid_gpu.collider.
             tris.push(t)
         }
     }
-    let local_positions = geo.positions.clone()
     let frames = Vec.with_capacity<ba_fluid_gpu.collider.deforming.DeformingMeshFrame>(geo.poses.len())
     for fi in 0u64..geo.poses.len() {
         let pm = geo.poses[fi]
-        let world = Vec.with_capacity<[f32; 3]>(local_positions.len())
-        for pi in 0u64..local_positions.len() {
-            let p = local_positions[pi]
+        let world = Vec.with_capacity<[f32; 3]>(geo.positions.len())
+        for pi in 0u64..geo.positions.len() {
+            let p = if use_frame_positions { geo.frame_positions[fi][pi] } else { geo.positions[pi] }
             let wp = pm.transform_point(Vec3.from_arr(p))
             world.push(wp.to_arr())
         }
@@ -2348,6 +2366,12 @@ priv fn ls_propagate_pinned_slivers(
     out
 }
 
+/// Coupled snow replay must never write uncoupled intermediate frames over
+/// already-solved coupled cache entries.
+pub fn snow_replay_intermediate_cache_enabled(couple_active: bool) -> bool {
+    !couple_active
+}
+
 pub fn ls_solve_snow_frame_scene_core(req: SnowSceneSolveRequest) -> SnowSolveResult needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Env } fails { FfiError } {
         if !ba_host.gpu_available() {
             fail err_engine("snow simulation requires a hardware GPU")
@@ -2653,15 +2677,35 @@ pub fn ls_solve_snow_frame_scene_core(req: SnowSceneSolveRequest) -> SnowSolveRe
         defer session.destroy()
         let couple_active = false
         let couple_stain = [0.8f32, 0.05f32, 0.02f32]
-        match spec_opt {
-            .Some(sp) => match sp.coupling {
-                .Some(c) => if c.enabled != 0u32 && req.liquids.len() > 0u64 {
-                    couple_active = true
-                    if c.stain_color[0u64] >= 0.0f32 {
-                        couple_stain = [std.f32.clamp(c.stain_color[0u64], 0.0f32, 1.0f32), std.f32.clamp(c.stain_color[1u64], 0.0f32, 1.0f32), std.f32.clamp(c.stain_color[2u64], 0.0f32, 1.0f32)]
-                    }
-                },
-                .None => {},
+        let matched_liq_idx: Option<u64> = .None
+        if req.liquids.len() > 0u64 {
+            for i in 0u64..req.liquids.len() {
+                if req.liquids[i].kind == "jet"
+                    && sim_persist_liquid_overlaps_bounds(source.config.min, source.config.max, req.liquids[i].clone())
+                {
+                    matched_liq_idx = .Some(i)
+                    break
+                }
+            }
+        }
+        let coupling_opt = match req.coupling {
+            .Some(c) => Option<BaSnowLiquidCoupling>.Some(c),
+            .None => match spec_opt {
+                .Some(sp) => sp.coupling,
+                .None => Option<BaSnowLiquidCoupling>.None,
+            },
+        }
+        match coupling_opt {
+            .Some(c) => if c.enabled != 0u32 {
+                match matched_liq_idx {
+                    .Some(_) => {
+                        couple_active = true
+                        if c.stain_color[0u64] >= 0.0f32 {
+                            couple_stain = [std.f32.clamp(c.stain_color[0u64], 0.0f32, 1.0f32), std.f32.clamp(c.stain_color[1u64], 0.0f32, 1.0f32), std.f32.clamp(c.stain_color[2u64], 0.0f32, 1.0f32)]
+                        }
+                    },
+                    .None => {},
+                }
             },
             .None => {},
         }
@@ -2676,7 +2720,7 @@ pub fn ls_solve_snow_frame_scene_core(req: SnowSceneSolveRequest) -> SnowSolveRe
             },
             .None => .None,
         }
-        if frame > 0u32 {
+        if frame > 0u32 && snow_replay_intermediate_cache_enabled(couple_active) {
             match cache_dir_opt.clone() {
                 .Some(dir) => {
                     let fr0 = session.frame() catch {
@@ -2696,7 +2740,7 @@ pub fn ls_solve_snow_frame_scene_core(req: SnowSceneSolveRequest) -> SnowSolveRe
                 e => fail ls_snow_err(e)
             }
             let cur = session.current_frame()
-            if cur < frame {
+            if cur < frame && snow_replay_intermediate_cache_enabled(couple_active) {
                 match cache_dir_opt.clone() {
                     .Some(dir) => {
                         let frc = session.frame() catch {
@@ -2714,13 +2758,19 @@ pub fn ls_solve_snow_frame_scene_core(req: SnowSceneSolveRequest) -> SnowSolveRe
         if couple_active {
             if frame == std.u32.MAX { fail err_invalid("snow frame overflow") }
             let trail = Vec.new<[f32; 3]>()
-            let liq0_obs = if req.liquid_obstacles.len() > 0u64 {
-                req.liquid_obstacles[0u64].clone()
+            let liq_idx = match matched_liq_idx { .Some(i) => i, .None => 0u64 }
+            let liq_obs = if liq_idx < req.liquid_obstacles.len() {
+                req.liquid_obstacles[liq_idx].clone()
             } else {
                 Vec.new<SimMeshInstance>()
             }
+            let liq_src = if liq_idx < req.liquids.len() {
+                req.liquids[liq_idx].clone()
+            } else {
+                fail err_invalid("snow-liquid coupling missing paired liquid source")
+            }
             for lf in 0u32..(frame + 1u32) {
-                let lpts = ls_liquid_positions(req.liquids[0u64].clone(), liq0_obs.view_of(), lf)?
+                let lpts = ls_liquid_positions(liq_src, liq_obs.view_of(), lf)?
                 for li in 0u64..lpts.len() {
                     trail.push(lpts[li])
                 }
