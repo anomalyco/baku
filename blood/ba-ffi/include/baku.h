@@ -1790,6 +1790,15 @@ BaStatus ba_scene_curves_shape(BaScene scene, uint32_t shape, uint32_t subdivisi
 #define BA_EXT_ACTOR_RIG 4u
 #define BA_EXT_ACTOR_HEARS_HIDDEN 8u
 #define BA_INPUTS_PLACED 1u
+/* Loft flags for ba_scene_loft. */
+#define BA_LOFT_CAP_START 1u
+#define BA_LOFT_CAP_END 2u
+#define BA_LOFT_CLOSED 4u
+/* Tube-path and sweep flags for ba_scene_tube_path and ba_scene_sweep_with. */
+#define BA_SWEEP_CAPS 1u
+#define BA_SWEEP_CLOSED 2u
+/* Extrude flags for ba_scene_extrude_2d. */
+#define BA_EXTRUDE_CAPS 1u
 
 /* Extension actors. An actor is an object (created as an empty when missing)
  * bound to an evaluator. Its meshes and curves become child objects named
@@ -2547,6 +2556,33 @@ typedef struct BaHostApi {
       const BaObstacle *obstacles, size_t obstacle_count,
       const BaLiquidOptions *options, const BaWindowKey *window_keys, size_t window_key_count,
       const char *nested_parent_dir, const char *nested_export_dir);
+  BaStatus (*scene_loft)(BaScene scene, const char *name,
+                         const float *points, size_t total_points,
+                         const uint32_t *ring_lengths, size_t ring_count,
+                         uint32_t flags, uint32_t *out_id);
+  BaStatus (*scene_tube_path)(BaScene scene, const char *name,
+                              const float *path, size_t path_count,
+                              float radius, const float *radii, uint32_t radius_stride,
+                              uint32_t segments, const float *up,
+                              uint32_t flags, uint32_t *out_id);
+  BaStatus (*scene_sweep_with)(BaScene scene, const char *name,
+                               const float *profile, size_t profile_count,
+                               const float *path, size_t path_count,
+                               const float *scales, uint32_t scale_stride,
+                               float twist_deg, const float *twists_deg,
+                               const float *up, uint32_t flags, uint32_t *out_id);
+  BaStatus (*scene_extrude_2d)(BaScene scene, const char *name,
+                               const float *outline, size_t outline_count,
+                               const float *holes, size_t total_hole_points,
+                               const uint32_t *hole_lengths, size_t hole_count,
+                               float z0, float depth, float bevel,
+                               uint32_t bevel_segments, uint32_t flags,
+                               uint32_t *out_id);
+  BaStatus (*material_set_extras_json)(BaScene scene, uint32_t mat_id,
+                                       const char *json, uint32_t merge);
+  BaStatus (*material_get_extras_json)(BaScene scene, uint32_t mat_id,
+                                       uint8_t *out_buf, size_t cap,
+                                       size_t *out_len);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */
@@ -2614,6 +2650,67 @@ BaStatus ba_scene_liquid_ex(BaScene scene, const char *preset, uint32_t material
                             const BaLiquidOptions *options, const BaWindowKey *window_keys,
                             size_t window_key_count, const char *nested_parent_dir,
                             const char *nested_export_dir);
+/* Loft rings: points holds total_points XYZ triples; ring_lengths holds the
+ * vertex count of each of ring_count consecutive rings and must sum to
+ * total_points. Each ring has 1 vertex (shared apex) or 3 or more. Every
+ * point must be finite. flags is a bitwise OR of BA_LOFT_CAP_START,
+ * BA_LOFT_CAP_END and BA_LOFT_CLOSED. name is a non-empty unique UTF-8 mesh
+ * name; out_id is required. */
+BaStatus ba_scene_loft(BaScene scene, const char *name,
+                       const float *points, size_t total_points,
+                       const uint32_t *ring_lengths, size_t ring_count,
+                       uint32_t flags, uint32_t *out_id);
+/* Sweep a circle or ellipse along path (path_count XYZ triples). radius_stride
+ * 0 uses constant radius (radii is ignored and may be NULL); stride 1 reads
+ * path_count radii (0 at an open end gives a shared apex tip); stride 2 reads
+ * 2 * path_count X/Y radii (both 0 at an open end gives a shared apex tip).
+ * Other strides are invalid. segments >= 3. up is NULL or 3 finite non-zero
+ * floats. flags is BA_SWEEP_CAPS | BA_SWEEP_CLOSED. name, out_id and finite
+ * path contract as for ba_scene_loft. */
+BaStatus ba_scene_tube_path(BaScene scene, const char *name,
+                            const float *path, size_t path_count,
+                            float radius, const float *radii, uint32_t radius_stride,
+                            uint32_t segments, const float *up,
+                            uint32_t flags, uint32_t *out_id);
+/* Sweep profile (profile_count XY pairs) along path (path_count XYZ triples).
+ * scale_stride 0 uses unit scale (scales is ignored and may be NULL); stride 1
+ * reads path_count uniform floats; stride 2 reads 2 * path_count X/Y floats
+ * (0 at an open end gives a shared apex tip). twist_deg is a total twist in
+ * degrees distributed along the path; twists_deg is NULL or path_count finite
+ * per-point twist angles (do not combine non-zero twist_deg with non-NULL
+ * twists_deg). up is NULL or 3 finite non-zero floats. flags is
+ * BA_SWEEP_CAPS | BA_SWEEP_CLOSED. */
+BaStatus ba_scene_sweep_with(BaScene scene, const char *name,
+                             const float *profile, size_t profile_count,
+                             const float *path, size_t path_count,
+                             const float *scales, uint32_t scale_stride,
+                             float twist_deg, const float *twists_deg,
+                             const float *up, uint32_t flags, uint32_t *out_id);
+/* Extrude a closed 2D outline (outline_count XY pairs) from z0 by depth with
+ * optional holes (total_hole_points XY pairs in hole_count rings described by
+ * hole_lengths; when hole_count is 0 total_hole_points must be 0 and holes /
+ * hole_lengths may be NULL). bevel is the rim bevel width (0 disables bevel;
+ * bevel_segments >= 1 is required when bevel > 0). flags is BA_EXTRUDE_CAPS. */
+BaStatus ba_scene_extrude_2d(BaScene scene, const char *name,
+                             const float *outline, size_t outline_count,
+                             const float *holes, size_t total_hole_points,
+                             const uint32_t *hole_lengths, size_t hole_count,
+                             float z0, float depth, float bevel,
+                             uint32_t bevel_segments, uint32_t flags,
+                             uint32_t *out_id);
+/* Set the material's glTF extras JSON object. merge != 0 merges top-level keys
+ * into the existing object (keeping unrelated keys); merge == 0 replaces it.
+ * An empty object ("{}") with merge == 0 removes the stored extras. json is a
+ * NUL-terminated UTF-8 JSON object; arrays, scalars, null and non-finite
+ * numbers are rejected. */
+BaStatus ba_material_set_extras_json(BaScene scene, uint32_t mat_id,
+                                     const char *json, uint32_t merge);
+/* Copy the material's glTF extras JSON object into out_buf. Writes the byte
+ * length to out_len; returns BA_BUFFER_TOO_SMALL when cap is smaller than the
+ * encoded object. Unset extras are "{}". */
+BaStatus ba_material_get_extras_json(BaScene scene, uint32_t mat_id,
+                                     uint8_t *out_buf, size_t cap,
+                                     size_t *out_len);
 
 const BaHostApi *ba_host_api(void);
 typedef int32_t (*BaBloodEntryFn)(const BaHostApi *api, BaScene scene);

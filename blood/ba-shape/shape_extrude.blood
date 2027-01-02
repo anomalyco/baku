@@ -316,6 +316,416 @@ pub fn ring(v: ba_shape.Value) -> Vec<[f32; 2]> fails { ba_shape.ShapeError } {
     out
 }
 
+priv fn ex_opt_num_value(o: ba_shape.Value, key: str, default: f32) -> f32 fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(o, key) {
+        .None => default,
+        .Some(v) => {
+            if ba_shape.Value.is_null(v) {
+                default
+            } else {
+                ba_shape.shape.num(v, key)?
+            }
+        }
+    }
+}
+
+priv fn ex_clean_ring(raw: [[f32; 2]], label: str) -> Vec<[f32; 2]> fails { ba_shape.ShapeError } {
+    let out = Vec.with_capacity<[f32; 2]>(raw.len())
+    for i in 0u64..raw.len() {
+        let p = raw[i]
+        if !(std.f32.is_finite(p[0]) && std.f32.is_finite(p[1])) {
+            fail ba_shape.err("${label}[${i}]: use finite coordinates | fix: pass finite x and y")
+        }
+        let keep = if out.len() == 0u64 {
+            true
+        } else {
+            let prev = out[out.len() - 1u64]
+            !(prev[0] == p[0] && prev[1] == p[1])
+        }
+        if keep {
+            out.push([p[0], p[1]])
+        }
+    }
+    while out.len() > 1u64 {
+        let first = out[0]
+        let last = out[out.len() - 1u64]
+        if first[0] == last[0] && first[1] == last[1] {
+            out.truncate(out.len() - 1u64)
+        } else {
+            break
+        }
+    }
+    if out.len() < 3u64 {
+        fail ba_shape.err("${label}: use at least 3 distinct points | fix: pass 3 or more points around the ring")
+    }
+    out
+}
+
+priv fn ex_check_triangles(g: ba_shape.Geometry, label: str) fails { ba_shape.ShapeError } {
+    if g.positions.len() == 0u64 || g.indices.len() == 0u64 {
+        fail ba_shape.err("the ${label} has no faces | fix: pass a profile that encloses an area")
+    }
+    for i in 0u64..g.positions.len() {
+        let p = g.positions[i]
+        if !(std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2])) {
+            fail ba_shape.err("the ${label} has a non-finite vertex | fix: use smaller coordinates")
+        }
+    }
+    let len = g.positions.len()
+    for ti in 0u64..g.indices.len() {
+        let tri = g.indices[ti]
+        let i = tri[0]
+        let j = tri[1]
+        let k = tri[2]
+        if !(i.to_u64() < len && j.to_u64() < len && k.to_u64() < len) {
+            fail ba_shape.err("the ${label} produced an invalid vertex index | fix: check the profile")
+        }
+        if i == j || j == k || i == k {
+            fail ba_shape.err("the ${label} has two points that coincide | fix: separate the profile points")
+        }
+        let a = ba_shape.dv3_from_arr(g.positions[i.to_u64()])
+        let b = ba_shape.dv3_from_arr(g.positions[j.to_u64()])
+        let c = ba_shape.dv3_from_arr(g.positions[k.to_u64()])
+        let n = math.DVec3.cross(math.DVec3.sub(b, a), math.DVec3.sub(c, a))
+        let area2 = math.DVec3.length_sq(n)
+        if !(area2 > 0.0f64 && std.f64.is_finite(area2)) {
+            fail ba_shape.err("the ${label} has a zero-area face | fix: separate the profile points or use a smaller bevel")
+        }
+    }
+}
+
+priv fn ex_build_prism_layers(
+    rings: Vec<Vec<[f32; 2]>>,
+    z0: f32,
+    z1: f32,
+    caps: bool,
+) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let tris = ex_caps(rings.view_of())?
+    let total_n = 0u64
+    for ri in 0u64..rings.len() {
+        total_n = std.u64.checked_add(total_n, rings[ri].len()) ?? fail ba_shape.err("profile point count overflow | fix: lower the point count")
+    }
+    if total_n > std.u32.MAX.to_u64() {
+        fail ba_shape.err("profile point count overflow | fix: lower the point count")
+    }
+    let layers = 2u64
+    let verts = std.u64.checked_mul(layers, total_n) ?? fail ba_shape.err("extrusion vertex count overflow | fix: lower the point count")
+    let side_tris = std.u64.checked_mul(2u64, total_n) ?? fail ba_shape.err("extrusion triangle count overflow | fix: lower the point count")
+    let cap_tris = if caps {
+        std.u64.checked_mul(2u64, tris.len()) ?? fail ba_shape.err("extrusion triangle count overflow | fix: lower the point count")
+    } else {
+        0u64
+    }
+    let total_tris = std.u64.checked_add(side_tris, cap_tris) ?? fail ba_shape.err("extrusion triangle count overflow | fix: lower the point count")
+    ba_shape.shape.check_size(verts, total_tris)?
+    let positions = Vec.with_capacity<[f32; 3]>(verts)
+    for zi in 0u64..2u64 {
+        let z = if zi == 0u64 { z0 } else { z1 }
+        for ri in 0u64..rings.len() {
+            for k in 0u64..rings[ri].len() {
+                let p = rings[ri][k]
+                positions.push([p[0], p[1], z])
+            }
+        }
+    }
+    let n32 = total_n.to_u32()
+    let indices = Vec.with_capacity<[u32; 3]>(total_tris)
+    let ring_start: u32 = 0u32
+    for ri in 0u64..rings.len() {
+        let count = rings[ri].len().to_u32()
+        let i: u32 = 0u32
+        while i < count {
+            let a = ring_start + i
+            let b = ring_start + ((i + 1u32) % count)
+            indices.push([a, b, b + n32])
+            indices.push([a, b + n32, a + n32])
+            i += 1u32
+        }
+        ring_start += count
+    }
+    if caps {
+        for ti in 0u64..tris.len() {
+            let t = tris[ti]
+            indices.push([t[0], t[2], t[1]])
+            indices.push([n32 + t[0], n32 + t[1], n32 + t[2]])
+        }
+    }
+    let g = ba_shape.Geometry { positions: positions, indices: indices }
+    ex_check_triangles(g.clone(), "extrusion")?
+    if caps {
+        return ba_shape.shape.require_solid(g, "remove collinear profile points")?
+    }
+    g
+}
+
+priv fn ex_ring_miters(ring: [[f32; 2]], label: str) -> Vec<math.DVec2> fails { ba_shape.ShapeError } {
+    let n = ring.len()
+    let normals = Vec.with_capacity<math.DVec2>(n)
+    for i in 0u64..n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        let ex = b[0].to_f64() - a[0].to_f64()
+        let ey = b[1].to_f64() - a[1].to_f64()
+        let len = std.f64.sqrt(ex * ex + ey * ey)
+        if !(std.f64.is_finite(len) && len > 0.0f64) {
+            fail ba_shape.err("the ${label} has two identical points | fix: remove repeated points")
+        }
+        normals.push(math.DVec2.new(-ey / len, ex / len))
+    }
+    let miters = Vec.with_capacity<math.DVec2>(n)
+    for i in 0u64..n {
+        let n0 = normals[(i + n - 1u64) % n]
+        let n1 = normals[i]
+        let denom = 1.0f64 + math.DVec2.dot(n0, n1)
+        if !(std.f64.is_finite(denom) && denom > 1e-9f64) {
+            fail ba_shape.err("a hairpin corner in the ${label} at point ${i} cannot be beveled | fix: round or remove the reversal")
+        }
+        let mx = (n0.x + n1.x) / denom
+        let my = (n0.y + n1.y) / denom
+        if !(std.f64.is_finite(mx) && std.f64.is_finite(my)) {
+            fail ba_shape.err("the bevel is too large for the ${label} | fix: use a smaller bevel")
+        }
+        miters.push(math.DVec2.new(mx, my))
+    }
+    miters
+}
+
+priv fn ex_build_beveled(
+    rings: Vec<Vec<[f32; 2]>>,
+    z0: f32,
+    z1: f32,
+    caps: bool,
+    bevel: f32,
+    bevel_segments: u64,
+    total_n: u64,
+) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let miters_all = Vec.with_capacity<Vec<math.DVec2>>(rings.len())
+    for ri in 0u64..rings.len() {
+        miters_all.push(ex_ring_miters(rings[ri].view_of(), "profile")?)
+    }
+    let bevel_f = bevel.to_f64()
+    let inset = Vec.with_capacity<Vec<[f32; 2]>>(rings.len())
+    for ri in 0u64..rings.len() {
+        let ring = rings[ri].view_of()
+        let miters = miters_all[ri].view_of()
+        let n = ring.len()
+        let qpts = Vec.with_capacity<math.DVec2>(n)
+        let ins = Vec.with_capacity<[f32; 2]>(n)
+        for i in 0u64..n {
+            let p = ring[i]
+            let m = miters[i]
+            let qx = p[0].to_f64() + m.x * bevel_f
+            let qy = p[1].to_f64() + m.y * bevel_f
+            if !(std.f64.is_finite(qx) && std.f64.is_finite(qy)) {
+                fail ba_shape.err("the bevel is too large for the profile or its holes | fix: use a smaller bevel")
+            }
+            let xf = qx.to_f32()
+            let yf = qy.to_f32()
+            if !(std.f32.is_finite(xf) && std.f32.is_finite(yf)) {
+                fail ba_shape.err("the bevel is too large for the profile or its holes | fix: use a smaller bevel")
+            }
+            qpts.push(math.DVec2.new(qx, qy))
+            ins.push([xf, yf])
+        }
+        for i in 0u64..n {
+            let qa = qpts[i]
+            let qb = qpts[(i + 1u64) % n]
+            let dx = qb.x - qa.x
+            let dy = qb.y - qa.y
+            let qlen = std.f64.sqrt(dx * dx + dy * dy)
+            if !(std.f64.is_finite(qlen) && qlen > 0.0f64) {
+                fail ba_shape.err("the bevel is too large for the profile or its holes | fix: use a smaller bevel")
+            }
+            let p = ring[i]
+            let pn = ring[(i + 1u64) % n]
+            let edx = pn[0].to_f64() - p[0].to_f64()
+            let edy = pn[1].to_f64() - p[1].to_f64()
+            if !(dx * edx + dy * edy > 0.0f64) {
+                fail ba_shape.err("the bevel is too large for the profile or its holes | fix: use a smaller bevel")
+            }
+        }
+        inset.push(ins)
+    }
+    let inset_res = try ex_caps(inset.view_of())
+    let cap_tris = match inset_res {
+        .Ok(v) => v,
+        .Err(e) => fail ba_shape.err("the bevel is too large for the profile or its holes: ${ba_shape.ShapeError.message(e)} | fix: use a smaller bevel"),
+    }
+    let seg_plus = std.u64.checked_add(bevel_segments, 1u64) ?? fail ba_shape.err("bevel layer count overflow | fix: lower the segment count")
+    let layers = std.u64.checked_mul(2u64, seg_plus) ?? fail ba_shape.err("bevel layer count overflow | fix: lower the segment count")
+    let verts = std.u64.checked_mul(layers, total_n) ?? fail ba_shape.err("bevel vertex count overflow | fix: lower the point count")
+    let transitions = std.u64.checked_sub(layers, 1u64) ?? fail ba_shape.err("bevel layer count overflow | fix: lower the segment count")
+    let edges_steps = std.u64.checked_mul(total_n, transitions) ?? fail ba_shape.err("bevel triangle count overflow | fix: lower the point count")
+    let side_tris = std.u64.checked_mul(edges_steps, 2u64) ?? fail ba_shape.err("bevel triangle count overflow | fix: lower the point count")
+    let cap_total = if caps {
+        std.u64.checked_mul(2u64, cap_tris.len()) ?? fail ba_shape.err("bevel triangle count overflow | fix: lower the point count")
+    } else {
+        0u64
+    }
+    let total_tris = std.u64.checked_add(side_tris, cap_total) ?? fail ba_shape.err("bevel triangle count overflow | fix: lower the point count")
+    ba_shape.shape.check_size(verts, total_tris)?
+    let z0d = z0.to_f64()
+    let z1d = z1.to_f64()
+    let segs_f = bevel_segments.to_f64()
+    let positions = Vec.with_capacity<[f32; 3]>(verts)
+    for l in 0u64..layers {
+        let d = 0.0f64
+        let z = 0.0f64
+        if l <= bevel_segments {
+            let s = l
+            if s == 0u64 {
+                d = bevel_f
+                z = z0d
+            } else if s == bevel_segments {
+                d = 0.0f64
+                z = z0d + bevel_f
+            } else {
+                let theta = (s.to_f64() / segs_f) * (std.f64.PI / 2.0f64)
+                let sc = std.f64.sin_cos(theta)
+                d = bevel_f * (1.0f64 - sc.1)
+                z = z0d + bevel_f * (1.0f64 - sc.0)
+            }
+        } else {
+            let s = l - (bevel_segments + 1u64)
+            if s == 0u64 {
+                d = 0.0f64
+                z = z1d - bevel_f
+            } else if s == bevel_segments {
+                d = bevel_f
+                z = z1d
+            } else {
+                let theta = (s.to_f64() / segs_f) * (std.f64.PI / 2.0f64)
+                let sc = std.f64.sin_cos(theta)
+                d = bevel_f * (1.0f64 - sc.1)
+                z = z1d - bevel_f + bevel_f * sc.0
+            }
+        }
+        let zf = z.to_f32()
+        if !std.f32.is_finite(zf) {
+            fail ba_shape.err("the bevel height is too large to store | fix: use a smaller bevel or depth")
+        }
+        for ri in 0u64..rings.len() {
+            let ring = rings[ri].view_of()
+            let miters = miters_all[ri].view_of()
+            for i in 0u64..ring.len() {
+                let p = ring[i]
+                let m = miters[i]
+                let qx = p[0].to_f64() + m.x * d
+                let qy = p[1].to_f64() + m.y * d
+                let xf = qx.to_f32()
+                let yf = qy.to_f32()
+                if !(std.f32.is_finite(xf) && std.f32.is_finite(yf)) {
+                    fail ba_shape.err("the bevel outline is too large to store | fix: use smaller coordinates or a smaller bevel")
+                }
+                positions.push([xf, yf, zf])
+            }
+        }
+    }
+    let indices = Vec.with_capacity<[u32; 3]>(total_tris)
+    let stride = total_n.to_u32()
+    for l in 0u64..(layers - 1u64) {
+        let base = (l * total_n).to_u32()
+        let ring_off: u32 = 0u32
+        for ri in 0u64..rings.len() {
+            let count = rings[ri].len().to_u32()
+            let i: u32 = 0u32
+            while i < count {
+                let a = base + ring_off + i
+                let b = base + ring_off + ((i + 1u32) % count)
+                indices.push([a, b, b + stride])
+                indices.push([a, b + stride, a + stride])
+                i += 1u32
+            }
+            ring_off += count
+        }
+    }
+    if caps {
+        let base_top = ((layers - 1u64) * total_n).to_u32()
+        for ti in 0u64..cap_tris.len() {
+            let t = cap_tris[ti]
+            indices.push([t[0], t[2], t[1]])
+            indices.push([base_top + t[0], base_top + t[1], base_top + t[2]])
+        }
+    }
+    let g = ba_shape.Geometry { positions: positions, indices: indices }
+    ex_check_triangles(g.clone(), "beveled extrusion")?
+    if caps {
+        return ba_shape.shape.require_solid(g, "use a smaller bevel or simpler profile")?
+    }
+    g
+}
+
+pub fn build_extrude(
+    outline_in: [[f32; 2]],
+    holes_in: [Vec<[f32; 2]>],
+    z0: f32,
+    z1: f32,
+    caps: bool,
+    bevel: f32,
+    bevel_segments: u64,
+) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    if !(std.f32.is_finite(z0) && std.f32.is_finite(z1)) {
+        fail ba_shape.err("extrusion z bounds must be finite | fix: pass finite z0 and z1")
+    }
+    if !(z0 < z1) {
+        fail ba_shape.err("z0 must be below z1 | fix: pass z0 < z1")
+    }
+    if !std.f32.is_finite(bevel) {
+        fail ba_shape.err("the bevel is not finite | fix: pass 0 or a positive width")
+    }
+    if bevel < 0.0f32 {
+        let bstr = ex_f32_str(bevel)
+        fail ba_shape.err("the bevel is ${bstr} | fix: pass 0 or a positive width")
+    }
+    if bevel > 0.0f32 {
+        if !(bevel_segments >= 1u64) {
+            fail ba_shape.err("the bevel has ${bevel_segments} segments | fix: pass 1 or more")
+        }
+        let two_bevel = 2.0f64 * bevel.to_f64()
+        let span = z1.to_f64() - z0.to_f64()
+        if !(two_bevel < span) {
+            let bstr = ex_f32_str(bevel)
+            let dstr = ex_f32_str(z1 - z0)
+            fail ba_shape.err("the bevel ${bstr} is too wide for depth ${dstr} | fix: use a bevel smaller than half the depth")
+        }
+    }
+    let rings = Vec.with_capacity<Vec<[f32; 2]>>(1u64)
+    let outer = ex_clean_ring(outline_in, "outline")?
+    let total_pts = 0u64
+    total_pts = std.u64.checked_add(total_pts, outer.len()) ?? fail ba_shape.err("profile point count overflow | fix: lower the point count")
+    if total_pts > std.u32.MAX.to_u64() {
+        fail ba_shape.err("profile point count overflow | fix: lower the point count")
+    }
+    rings.push(outer)
+    for hi in 0u64..holes_in.len() {
+        let hole = ex_clean_ring(holes_in[hi].view_of(), "hole ${hi}")?
+        total_pts = std.u64.checked_add(total_pts, hole.len()) ?? fail ba_shape.err("profile point count overflow | fix: lower the point count")
+        if total_pts > std.u32.MAX.to_u64() {
+            fail ba_shape.err("profile point count overflow | fix: lower the point count")
+        }
+        rings.push(hole)
+    }
+    for i in 0u64..rings.len() {
+        let signed = area(rings[i].view_of())
+        if !(std.f64.is_finite(signed) && signed != 0.0f64) {
+            fail ba_shape.err("the profile encloses no area | fix: pass 3 or more distinct points that are not in one line")
+        }
+        if i == 0u64 {
+            if signed < 0.0f64 {
+                rings[i].reverse()
+            }
+        } else {
+            if signed > 0.0f64 {
+                rings[i].reverse()
+            }
+        }
+    }
+    if bevel == 0.0f32 {
+        return ex_build_prism_layers(rings, z0, z1, caps)?
+    }
+    ex_build_beveled(rings, z0, z1, caps, bevel, bevel_segments, total_pts)?
+}
+
 pub fn build(a: [ba_shape.Value], o: ba_shape.Value) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
     if a.len() < 3u64 {
         fail ba_shape.err("extrusion: missing required positional arguments")
@@ -323,30 +733,31 @@ pub fn build(a: [ba_shape.Value], o: ba_shape.Value) -> ba_shape.Geometry fails 
     let lo = ba_shape.shape.num(a[1], "z0")?
     let hi = ba_shape.shape.num(a[2], "z1")?
     if !(lo < hi) {
-        fail ba_shape.err("use z0 < z1")
+        fail ba_shape.err("use z0 < z1 | fix: pass z0 below z1")
     }
-    let rings = Vec.with_capacity<Vec<[f32; 2]>>(1u64)
-    rings.push(ring(a[0])?)
-    let n = rings[0].len()
-    let holes_opt = ba_shape.Value.get(o, "holes")
-    if holes_opt is .Some(holes) {
-        if !ba_shape.Value.is_array(holes) {
-            fail ba_shape.err("use holes:[ringXY,...]")
-        }
-        let count = ba_shape.Value.len(holes)
-        for k in 0u64..count {
-            let hole = ba_shape.Value.at_or_null(holes, k)
-            let pts = ring(hole)?
-            let total = n.checked_add(pts.len()) ?? fail ba_shape.err("profile point count overflow")
-            if total > std.u32.MAX.to_u64() {
-                fail ba_shape.err("profile point count overflow")
+    let depth = hi - lo
+    if !(std.f32.is_finite(depth) && depth > 0.0f32) {
+        fail ba_shape.err("the extrusion depth is too large | fix: use smaller z0 and z1")
+    }
+    let outline = ring(a[0])?
+    let holes = Vec.with_capacity<Vec<[f32; 2]>>(0u64)
+    match ba_shape.Value.get(o, "holes") {
+        .None => {}
+        .Some(hv) => {
+            if !ba_shape.Value.is_array(hv) {
+                fail ba_shape.err("use holes:[ringXY,...] | fix: pass an array of rings")
             }
-            n = total
-            rings.push(pts)
+            let count = ba_shape.Value.len(hv)
+            for k in 0u64..count {
+                let hole = ba_shape.Value.at_or_null(hv, k)
+                holes.push(ring(hole)?)
+            }
         }
     }
-    let solid = ex_prism(mut rings, lo, hi)?
-    solid
+    let caps = ba_shape.shape.flag(ba_shape.Value.get_or_null(o, "caps"), true, "caps")?
+    let bevel = ex_opt_num_value(o, "bevel", 0.0f32)?
+    let bevel_segs = ba_shape.shape.count(ba_shape.Value.get_or_null(o, "bevelSegs"), 1u64, 0u64, std.u64.MAX, "bevelSegs")?
+    build_extrude(outline.view_of(), holes.view_of(), lo, hi, caps, bevel, bevel_segs)?
 }
 
 priv fn ex_prism(mut rings: Vec<Vec<[f32; 2]>>, lo: f32, hi: f32) -> ba_shape.Geometry fails { ba_shape.ShapeError } {

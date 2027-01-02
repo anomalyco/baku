@@ -83,11 +83,17 @@ pub const BA_EXT_ACTOR_PLACED: u32 = 2u32
 pub const BA_EXT_ACTOR_RIG: u32 = 4u32
 pub const BA_EXT_ACTOR_HEARS_HIDDEN: u32 = 8u32
 pub const BA_INPUTS_PLACED: u32 = 1u32
+pub const BA_LOFT_CAP_START: u32 = 1u32
+pub const BA_LOFT_CAP_END: u32 = 2u32
+pub const BA_LOFT_CLOSED: u32 = 4u32
+pub const BA_SWEEP_CAPS: u32 = 1u32
+pub const BA_SWEEP_CLOSED: u32 = 2u32
+pub const BA_EXTRUDE_CAPS: u32 = 1u32
 
 /// Number of function-pointer slots in `BaHostApi` (excluding the 8-byte header).
-pub const BA_HOST_API_SLOT_COUNT: u64 = 346u64
-/// Exact byte size of `BaHostApi` on 64-bit targets: 8 + 346 * 8 = 2776.
-pub const BA_HOST_API_SIZE: u64 = 2776u64
+pub const BA_HOST_API_SLOT_COUNT: u64 = 352u64
+/// Exact byte size of `BaHostApi` on 64-bit targets: 8 + 352 * 8 = 2824.
+pub const BA_HOST_API_SIZE: u64 = 2824u64
 /// Bitmask of all valid `BaLiquidOptions.flags` bits (through bit 8).
 pub const BA_LIQUID_KNOWN_FLAGS: u32 = 511u32
 
@@ -1827,7 +1833,7 @@ pub struct BaBoneDef {
     pub roll: f32
 }
 
-/// Exact `BaHostApi` v3 layout: 8-byte header + 346 function-pointer slots (2776 bytes, align 8).
+/// Exact `BaHostApi` v3 layout: 8-byte header + 352 function-pointer slots (2824 bytes, align 8).
 @repr(C)
 pub struct BaHostApi {
     pub abi_version: u32
@@ -2178,6 +2184,12 @@ pub struct BaHostApi {
     pub scene_point_cloud: u64
     pub object_set_instance_ids: u64
     pub scene_liquid_ex: u64
+    pub scene_loft: u64
+    pub scene_tube_path: u64
+    pub scene_sweep_with: u64
+    pub scene_extrude_2d: u64
+    pub material_set_extras_json: u64
+    pub material_get_extras_json: u64
 }
 
 pub fn BaBytes.empty() -> BaBytes {

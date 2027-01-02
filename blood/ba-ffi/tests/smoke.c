@@ -23,6 +23,60 @@ int main(int argc, char **argv) {
   CHECK(ba_scene_add_mesh(scene, "Triangle", vertices, 3, faces, 1, &id));
   CHECK(ba_scene_set_transform(scene, id, trs));
   CHECK(ba_geonodes_eval(scene, id, matrix, 1));
+  {
+    const BaHostApi *api = ba_host_api();
+    assert(api && api->abi_version == BA_HOST_ABI_VERSION &&
+           api->struct_size == sizeof(BaHostApi));
+    assert(api->scene_loft && api->scene_loft == ba_scene_loft);
+    assert(api->scene_tube_path && api->scene_tube_path == ba_scene_tube_path);
+    assert(api->scene_sweep_with && api->scene_sweep_with == ba_scene_sweep_with);
+    assert(api->scene_extrude_2d && api->scene_extrude_2d == ba_scene_extrude_2d);
+    assert(api->material_set_extras_json &&
+           api->material_set_extras_json == ba_material_set_extras_json);
+    assert(api->material_get_extras_json &&
+           api->material_get_extras_json == ba_material_get_extras_json);
+
+    const float loft_pts[] = {
+      -0.5f, -0.5f, 0.0f, 0.5f, -0.5f, 0.0f, 0.5f, 0.5f, 0.0f, -0.5f, 0.5f, 0.0f,
+      -0.25f, -0.25f, 1.0f, 0.25f, -0.25f, 1.0f, 0.25f, 0.25f, 1.0f, -0.25f, 0.25f, 1.0f
+    };
+    const uint32_t loft_lens[] = {4u, 4u};
+    uint32_t out_id = 0u;
+    CHECK(api->scene_loft(scene, "SmokeLoft", loft_pts, 8u, loft_lens, 2u,
+                          BA_LOFT_CAP_START | BA_LOFT_CAP_END, &out_id));
+
+    const float tube_path[] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    CHECK(api->scene_tube_path(scene, "SmokeTube", tube_path, 2u, 0.2f, NULL, 0u,
+                               12u, NULL, BA_SWEEP_CAPS, &out_id));
+
+    const float profile[] = {-0.1f, -0.05f, 0.1f, -0.05f, 0.1f, 0.05f, -0.1f, 0.05f};
+    const float sweep_path[] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    CHECK(api->scene_sweep_with(scene, "SmokeSweep", profile, 4u, sweep_path, 2u,
+                                NULL, 0u, 0.0f, NULL, NULL, BA_SWEEP_CAPS, &out_id));
+
+    const float outline[] = {-1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f};
+    CHECK(api->scene_extrude_2d(scene, "SmokeExtrude", outline, 4u, NULL, 0u,
+                                NULL, 0u, 0.0f, 0.5f, 0.02f, 1u, BA_EXTRUDE_CAPS,
+                                &out_id));
+
+    const BaMaterial mat = {{0.8f, 0.8f, 0.8f}, 0.0f, 0.5f, {0.0f, 0.0f, 0.0f},
+                            0.0f, 0.0f, 0.0f, 1.0f};
+    uint32_t mat_id = BA_INVALID_ID;
+    CHECK(ba_scene_material(scene, "ExtrasMat", &mat, &mat_id));
+    CHECK(ba_material_set_extras_json(
+        scene, mat_id, "{\"overdriveTint\":[0.25,0.5,0.75]}", 1u));
+    const char *want_extras = "{\"overdriveTint\":[0.25,0.5,0.75]}";
+    size_t elen = 0u;
+    assert(ba_material_get_extras_json(scene, mat_id, NULL, 0u, &elen) ==
+           BA_BUFFER_TOO_SMALL);
+    assert(elen == strlen(want_extras));
+    char *ebuf = malloc(elen);
+    assert(ebuf);
+    CHECK(ba_material_get_extras_json(scene, mat_id, (uint8_t *)ebuf, elen, &elen));
+    assert(elen == strlen(want_extras));
+    assert(memcmp(ebuf, want_extras, elen) == 0);
+    free(ebuf);
+  }
   CHECK(ba_scene_save_blend(scene, "smoke.blend"));
   CHECK(ba_scene_free(scene));
   assert(ba_scene_free(scene) == BA_INVALID_HANDLE);

@@ -806,7 +806,60 @@ priv fn glb_unit(v: f32, fallback: f32) -> f32 {
     return fallback
 }
 
-priv fn glb_material_value(mut doc: GlbDoc, images: [GlbLoadedImage], mut cache: Map<u64, Option<u64>>, material: Material) -> Result<(std.json.Value, bool), BlendError> {
+priv fn glb_material_extras(blend: Blend, material_old: u64) -> Result<Option<std.json.Value>, BlendError> {
+    let .Some(raw) = blend.get(material_old) else {
+        return .Ok(.None)
+    }
+    let .Some(props) = raw.follow("id.properties") else {
+        return .Ok(.None)
+    }
+    if props.ty != "IDProperty" || props.int("type") != 6i64 {
+        return .Ok(.None)
+    }
+    let members = props.list("data.group")
+    let i = 0u64
+    while i < members.len() {
+        let member = members[i]
+        if member.ty == "IDProperty" && member.string("name") == "gltf2_extras" {
+            if member.int("type") != 0i64 {
+                return .Err(err_invalid("material gltf2_extras must be a string IDProperty"))
+            }
+            if member.int("subtype") != 0i64 {
+                return .Err(err_invalid("material gltf2_extras must be a UTF-8 string IDProperty"))
+            }
+            let .Some(raw_bytes) = member.data_bytes("data.pointer") else {
+                return .Err(err_invalid("material gltf2_extras has no data block"))
+            }
+            let bytes = raw_bytes
+            let end = 0u64
+            while end < bytes.len() {
+                if bytes[end] == 0u8 {
+                    break
+                }
+                end = end + 1u64
+            }
+            let text = match (try std.text.from_utf8_slice(bytes[0u64..end])) {
+                .Ok(s) => s
+                .Err(_) => return .Err(err_invalid("material gltf2_extras is not valid UTF-8")),
+            }
+            let parsed = match (try std.json.Value.parse(text)) {
+                .Ok(v) => v
+                .Err(_) => return .Err(err_invalid("material gltf2_extras is not valid JSON")),
+            }
+            if parsed is .Object { keys, values: _ } {
+                if keys.len() > 0u64 {
+                    return .Ok(.Some(parsed))
+                }
+                return .Ok(.None)
+            }
+            return .Err(err_invalid("material gltf2_extras must be a JSON object"))
+        }
+        i = i + 1u64
+    }
+    .Ok(.None)
+}
+
+priv fn glb_material_value(mut doc: GlbDoc, images: [GlbLoadedImage], mut cache: Map<u64, Option<u64>>, blend: Blend, material: Material) -> Result<(std.json.Value, bool), BlendError> {
     let tree_opt = Material.nodetree(material)
     let base_color: [f32; 4] = material.base_color
     let metallic_raw: f32 = material.metallic
@@ -882,6 +935,10 @@ priv fn glb_material_value(mut doc: GlbDoc, images: [GlbLoadedImage], mut cache:
     } else if alpha_factor < 1.0f32 {
         value.push("alphaMode", glb_json_str("BLEND"))
     }
+    match glb_material_extras(blend, material.old)? {
+        .Some(extras) => value.push("extras", extras),
+        .None => {}
+    }
     return .Ok((value.finish(), has_base_tex || has_normal_tex))
 }
 
@@ -893,7 +950,7 @@ priv fn glb_build_materials(mut doc: GlbDoc, blend: Blend, images: [GlbLoadedIma
     while i < mats.len() {
         let material = mats[i]
         let index = doc.materials.len()
-        let pair = glb_material_value(mut doc, images, mut cache, material)?
+        let pair = glb_material_value(mut doc, images, mut cache, blend, material)?
         std.buf.push(mut doc.materials, pair.0)
         doc.mat_tex.push(pair.1)
         out.insert(material.old, index)

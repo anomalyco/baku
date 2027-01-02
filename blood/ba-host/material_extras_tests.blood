@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: MIT
+namespace ba_host
+
+// Round-trip material gltf2_extras through the .blend encode/reload bridge.
+
+priv fn host_extras_rich_text() -> str {
+    let s: str = "{\"overdriveTint\":[1.8,0.35,0.1,1.0],\"nested\":{\"emitter\":\"cyan\",\"levels\":[1,2,3]},\"tags\":[\"a\",\"b\"],\"mixed\":[1,\"two\",true,null,{\"k\":\"v\"}],\"flag\":true,\"none\":null,\"escaped\":\"line\\nquote\\\"slash\\\\tab\\t\",\"nul\":\"a\\u0000b\",\"unicode\":\"h\\u00e9llo \\u2603\",\"pad\":\""
+    let chunk = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_"
+    let i = 0u64
+    while i < 80u64 {
+        s.push(chunk)
+        i += 1u64
+    }
+    s.push("\"}")
+    s
+}
+
+priv fn host_material_prop(mats: [ba_commands.dom.MaterialData], name: str, key: str) -> Option<std.json.Value> {
+    let i = 0u64
+    while i < mats.len() {
+        if mats[i].name == name {
+            return mats[i].idprops.get_cloned(key)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "material gltf2_extras persists through blend encode and reload" {
+    provide { std.sys.Host, ba_core.CoreOs, ba_farm.FarmOs } {
+        let eng = match ba_commands.dom.NativeEngine.new() {
+            .Ok(e) => e
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let mat_extras = match eng.create(ba_commands.dom.Kind.Material, "MatExtras") {
+            .Ok(h) => h
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let mat_plain = match eng.create(ba_commands.dom.Kind.Material, "MatPlain") {
+            .Ok(h) => h
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let rich_text = host_extras_rich_text()
+        let rich = match ba_commands.jv.parse(rich_text.clone()) {
+            .Ok(v) => v
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert eng.idprop_set(mat_extras, ba_commands.assets.model.GLTF_EXTRAS_IDPROP.clone(), ba_commands.jv.str_v(rich_text.clone())).is_ok()
+        assert eng.idprop_set(mat_plain, "cycles", ba_commands.jv.str_v("cycles-data")).is_ok()
+        assert eng.idprop_set(mat_plain, "ba_actor_part", ba_commands.jv.str_v("Body")).is_ok()
+
+        let bytes = match encode_cmd_engine_blend_rooted(eng, false, .None) {
+            .Ok(b) => b
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert bytes.len() > 12u64
+        assert std.bytes.starts_with(bytes.view_of(), b"BLENDER")
+        let reopened = match cmd_engine_from_blend_bytes(bytes.view_of(), "", false) {
+            .Ok(e) => e
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let mats = reopened.doc.materials
+        let got = match host_material_prop(mats.view_of(), "MatExtras", ba_commands.assets.model.GLTF_EXTRAS_IDPROP) {
+            .Some(v) => v
+            .None => {
+                assert false
+                ba_commands.jv.null_v()
+            }
+        }
+        let got_text = match got {
+            .Str { value } => value.clone()
+            _ => {
+                assert false
+                "".clone()
+            }
+        }
+        assert got_text.len() > 4096u64
+        assert got_text == rich_text
+        let parsed = match ba_commands.jv.parse(got_text) {
+            .Ok(v) => v
+            .Err(_) => {
+                assert false
+                ba_commands.jv.null_v()
+            }
+        }
+        assert ba_commands.jv.eq_val(parsed, rich)
+        assert host_material_prop(mats.view_of(), "MatPlain", ba_commands.assets.model.GLTF_EXTRAS_IDPROP).is_none()
+        let cycles_got = match host_material_prop(mats.view_of(), "MatPlain", "cycles") {
+            .Some(v) => v
+            .None => {
+                assert false
+                ba_commands.jv.null_v()
+            }
+        }
+        assert ba_commands.jv.eq_val(cycles_got, ba_commands.jv.str_v("cycles-data"))
+        let part_got = match host_material_prop(mats.view_of(), "MatPlain", "ba_actor_part") {
+            .Some(v) => v
+            .None => {
+                assert false
+                ba_commands.jv.null_v()
+            }
+        }
+        assert ba_commands.jv.eq_val(part_got, ba_commands.jv.str_v("Body"))
+    }
+}

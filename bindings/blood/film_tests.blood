@@ -717,3 +717,361 @@ test "SnowBakeOptions serializes formats, spaces, regions and maps" {
     assert custom.contains("\"margin_px\":8")
 }
 
+
+priv fn ft_parse_json(text: str) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    parsed
+}
+
+priv fn ft_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } {
+        if keys.len() != values.len() { return .None }
+        for i in 0u64..keys.len() {
+            if keys[i] == key { return .Some(values[i].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn ft_str_value(v: std.json.Value, key: str) -> Option<str> {
+    match ft_field(v, key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn ft_bool_value(v: std.json.Value, key: str) -> Option<bool> {
+    match ft_field(v, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn ft_num_f64(v: std.json.Value, key: str) -> Option<f64> {
+    let text = match ft_field(v, key) {
+        .Some(.Number { value }) => value.text.clone(),
+        _ => return .None,
+    }
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(text)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    parsed
+}
+
+priv fn ft_list_len(v: std.json.Value, key: str) -> Option<u64> {
+    match ft_field(v, key) {
+        .Some(.List { items }) => .Some(items.len()),
+        _ => .None,
+    }
+}
+
+test "spline spline_2d and ellipse_ring geometry and validation" {
+    let open = spline([0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 2.0, 0.0, 0.0], 2u32, false)?
+    assert open.len() == 15u64
+    assert open[0u64] == 0.0 && open[1u64] == 0.0 && open[2u64] == 0.0
+    assert open[12u64] == 2.0 && open[13u64] == 0.0 && open[14u64] == 0.0
+    assert open[6u64] == 1.0 && open[7u64] == 1.0
+
+    let closed_tail = spline([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], 2u32, true)?
+    let closed = spline([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], 2u32, true)?
+    assert closed_tail.len() == 18u64 && closed.len() == 18u64
+    assert closed_tail[0u64] == 0.0 && closed_tail[1u64] == 0.0 && closed_tail[2u64] == 0.0
+    for i in 0u64..closed.len() {
+        assert std.f32.abs(closed_tail[i] - closed[i]) < 1e-5f32
+    }
+
+    let open2 = spline_2d([0.0, 0.0, 1.0, 1.0, 2.0, 0.0], 2u32, false)?
+    assert open2.len() == 10u64
+    assert open2[0u64] == 0.0 && open2[1u64] == 0.0
+    assert open2[8u64] == 2.0 && open2[9u64] == 0.0
+    let closed2 = spline_2d([0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 3u32, true)?
+    assert closed2.len() == 18u64
+    assert closed2[0u64] == 0.0 && closed2[1u64] == 0.0
+
+    let ring = ellipse_ring(0.5, 1.0, 0.5, 8u32)?
+    assert ring.len() == 24u64
+    for i in 0u64..8u64 {
+        assert ring[i * 3u64 + 2u64] == 0.5
+    }
+    let max_x = 0.0f32
+    let max_y = 0.0f32
+    for i in 0u64..8u64 {
+        if ring[i * 3u64] > max_x { max_x = ring[i * 3u64] }
+        if ring[i * 3u64 + 1u64] > max_y { max_y = ring[i * 3u64 + 1u64] }
+    }
+    assert std.f32.abs(max_x - 1.0f32) < 1e-5f32
+    assert std.f32.abs(max_y - 0.5f32) < 1e-5f32
+    let apex = ellipse_ring(1.5, 0.0, 0.0, 12u32)?
+    assert apex.len() == 3u64
+    assert apex[0u64] == 0.0 && apex[1u64] == 0.0 && apex[2u64] == 1.5
+
+    let toobad = try { spline([0.0, 0.0, 0.0], 2u32, false)?; BA_OK } catch { BaError { status } => status }
+    assert toobad == BA_INVALID_ARGUMENT
+    let closed_bad = try { spline([0.0, 0.0, 0.0, 1.0, 0.0, 0.0], 1u32, true)?; BA_OK } catch { BaError { status } => status }
+    assert closed_bad == BA_INVALID_ARGUMENT
+    let zero_seg = try { spline([0.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0u32, false)?; BA_OK } catch { BaError { status } => status }
+    assert zero_seg == BA_INVALID_ARGUMENT
+    let bad_pack = try { spline([0.0, 0.0, 0.0, 1.0], 1u32, false)?; BA_OK } catch { BaError { status } => status }
+    assert bad_pack == BA_INVALID_ARGUMENT
+    let nan_pt = try { spline([0.0, 0.0, 0.0, 1.0, 0.0, std.f32.NAN], 1u32, false)?; BA_OK } catch { BaError { status } => status }
+    assert nan_pt == BA_INVALID_ARGUMENT
+    let half = try { ellipse_ring(0.0, 1.0, 0.0, 8u32)?; BA_OK } catch { BaError { status } => status }
+    assert half == BA_INVALID_ARGUMENT
+    let neg = try { ellipse_ring(0.0, -1.0, 0.5, 8u32)?; BA_OK } catch { BaError { status } => status }
+    assert neg == BA_INVALID_ARGUMENT
+    let few = try { ellipse_ring(0.0, 1.0, 0.5, 2u32)?; BA_OK } catch { BaError { status } => status }
+    assert few == BA_INVALID_ARGUMENT
+}
+
+test "loft tube_path sweep_with extrude_2d build validated solids" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+
+        let r0 = ellipse_ring(0.0, 0.5, 0.5, 12u32)?
+        let r1 = ellipse_ring(1.0, 0.25, 0.25, 12u32)?
+        let tip = ellipse_ring(1.5, 0.0, 0.0, 12u32)?
+        let loft_rings: [Vec<f32>; 3] = [r0, r1, tip]
+        let loft = s.loft("Loft", loft_rings, LoftOptions {})?
+        let lc = loft.mesh_counts()?
+        assert lc.verts == 25u64
+        let lb = loft.bounds()?
+        assert std.f32.abs(lb.min[2u64]) < 1e-4f32
+        assert std.f32.abs(lb.max[2u64] - 1.5f32) < 1e-4f32
+        assert std.f32.abs(lb.min[0u64] + 0.5f32) < 0.01f32
+        assert std.f32.abs(lb.max[0u64] - 0.5f32) < 0.01f32
+
+        let cb0 = ellipse_ring(0.0, 0.5, 0.5, 8u32)?
+        let cb1 = ellipse_ring(0.5, 0.6, 0.6, 8u32)?
+        let cb2 = ellipse_ring(1.0, 0.5, 0.5, 8u32)?
+        let closed_rings: [Vec<f32>; 3] = [cb0.clone(), cb1, cb2]
+        let closed_loft = s.loft("ClosedBand", closed_rings, LoftOptions { closed: true })?
+        let cc = closed_loft.mesh_counts()?
+        assert cc.verts == 24u64
+        let clb = closed_loft.bounds()?
+        assert std.f32.abs(clb.min[2u64]) < 1e-4f32
+        assert std.f32.abs(clb.max[2u64] - 1.0f32) < 1e-4f32
+
+        let empty_ring: Vec<f32> = []
+        let bad_rings: [Vec<f32>; 2] = [empty_ring, cb0.clone()]
+        let empty_err = try { s.loft("EmptyRing", bad_rings, LoftOptions {})?; BA_OK } catch { BaError { status } => status }
+        assert empty_err == BA_INVALID_ARGUMENT
+        let odd_ring: Vec<f32> = [0.0, 0.0, 0.0, 1.0]
+        let odd_rings: [Vec<f32>; 2] = [odd_ring, cb0]
+        let odd_err = try { s.loft("OddRing", odd_rings, LoftOptions {})?; BA_OK } catch { BaError { status } => status }
+        assert odd_err == BA_INVALID_ARGUMENT
+
+        let path = spline([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0], 2u32, false)?
+        let pipe = s.tube_path("Pipe", path, TubeOptions { radius: 0.2, segments: 12u32 })?
+        let pc = pipe.mesh_counts()?
+        assert pc.verts == 60u64
+        let pb = pipe.bounds()?
+        assert std.f32.abs(pb.min[2u64]) < 0.25f32
+        assert std.f32.abs(pb.max[2u64] - 2.0f32) < 0.25f32
+        assert pb.max[0u64] - pb.min[0u64] > 0.35f32
+
+        let tip_path: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0]
+        let tip_tube = s.tube_path("TipPipe", tip_path, TubeOptions {
+            radii_xy: [0.3, 0.2, 0.3, 0.2, 0.0, 0.0],
+            segments: 10u32,
+            up: .Some([0.0, 1.0, 0.0]),
+        })?
+        let tc = tip_tube.mesh_counts()?
+        assert tc.verts == 21u64
+        let tb = tip_tube.bounds()?
+        assert std.f32.abs(tb.max[2u64] - 2.0f32) < 1e-4f32
+
+        let both = try {
+            let _ = s.tube_path("BothRadii", tip_path, TubeOptions { radii: [0.3, 0.3, 0.3], radii_xy: [0.3, 0.3, 0.3, 0.3, 0.3, 0.3] })?
+            BA_OK
+        } catch { BaError { status } => status }
+        assert both == BA_INVALID_ARGUMENT
+        let wrong_len = try {
+            let _ = s.tube_path("BadRadii", tip_path, TubeOptions { radii: [0.3, 0.3] })?
+            BA_OK
+        } catch { BaError { status } => status }
+        assert wrong_len == BA_INVALID_ARGUMENT
+        let bad_segs = try {
+            let _ = s.tube_path("BadSegments", tip_path, TubeOptions { segments: 2u32 })?
+            BA_OK
+        } catch { BaError { status } => status }
+        assert bad_segs == BA_INVALID_ARGUMENT
+
+        let profile: [f32; 8] = [-0.1, -0.05, 0.1, -0.05, 0.1, 0.05, -0.1, 0.05]
+        let sweep = s.sweep_with("Sweep", profile, tip_path, SweepOptions {
+            scales_xy: [1.0, 1.0, 0.5, 0.5, 0.0, 0.0],
+            twists_deg: [0.0, 45.0, 90.0],
+            up: .Some([0.0, 1.0, 0.0]),
+        })?
+        let sc = sweep.mesh_counts()?
+        assert sc.verts == 9u64
+        let sb = sweep.bounds()?
+        assert std.f32.abs(sb.max[2u64] - 2.0f32) < 1e-4f32
+        let both_twist = try {
+            let _ = s.sweep_with("BothTwist", profile, tip_path, SweepOptions {
+                twist_deg: 30.0,
+                twists_deg: [0.0, 10.0, 20.0],
+            })?
+            BA_OK
+        } catch { BaError { status } => status }
+        assert both_twist == BA_INVALID_ARGUMENT
+        let both_scales = try {
+            let _ = s.sweep_with("BothScales", profile, tip_path, SweepOptions {
+                scales: [1.0, 1.0, 1.0],
+                scales_xy: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            })?
+            BA_OK
+        } catch { BaError { status } => status }
+        assert both_scales == BA_INVALID_ARGUMENT
+        let bad_twists = try {
+            let _ = s.sweep_with("BadTwists", profile, tip_path, SweepOptions { twists_deg: [0.0, 45.0] })?
+            BA_OK
+        } catch { BaError { status } => status }
+        assert bad_twists == BA_INVALID_ARGUMENT
+
+        let outline: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0]
+        let no_holes: Vec<Vec<f32>> = []
+        let slab = s.extrude_2d("Slab", outline, no_holes.view_of(), 0.5, ExtrudeOptions {})?
+        let slc = slab.mesh_counts()?
+        assert slc.verts == 8u64 && slc.tris == 12u64
+        let slb = slab.bounds()?
+        assert std.f32.abs(slb.min[2u64]) < 1e-4f32
+        assert std.f32.abs(slb.max[2u64] - 0.5f32) < 1e-4f32
+
+        let holes: [Vec<f32>; 2] = [
+            [-0.6, -0.6, -0.2, -0.6, -0.2, -0.2, -0.6, -0.2],
+            [0.2, 0.2, 0.6, 0.2, 0.6, 0.6, 0.2, 0.6],
+        ]
+        let holed = s.extrude_2d("Holed", outline, holes, 1.0, ExtrudeOptions { bevel: 0.05, bevel_segments: 2u32 })?
+        let hc = holed.mesh_counts()?
+        assert hc.verts > 8u64 && hc.tris > 12u64
+        let hb = holed.bounds()?
+        assert hb.min[0u64] >= -1.001f32 && hb.max[0u64] <= 1.001f32
+        assert hb.min[2u64] >= -0.001f32 && hb.max[2u64] <= 1.001f32
+
+        let empty_hole: Vec<f32> = []
+        let bad_holes: [Vec<f32>; 1] = [empty_hole]
+        let hole_err = try { s.extrude_2d("BadHole", outline, bad_holes, 1.0, ExtrudeOptions {})?; BA_OK } catch { BaError { status } => status }
+        assert hole_err == BA_INVALID_ARGUMENT
+        let odd_outline: [f32; 6] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0]
+        let odd_err = try { s.extrude_2d("OddOutline", odd_outline, no_holes.view_of(), 1.0, ExtrudeOptions {})?; BA_OK } catch { BaError { status } => status }
+        assert odd_err == BA_INVALID_ARGUMENT
+
+        s.lint()?
+    }
+}
+
+test "material glTF extras typed setters merge remove clear parse and hollow tube" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let m = s.material("Extras", pbr(0.5, 0.5, 0.5, 0.0, 0.5))?
+        assert m.extras_json()? == "{}"
+
+        m.set_extra_json("{\"a\":1,\"b\":\"x\"}")?
+        m.set_extra_json("{\"b\":\"y\",\"c\":true}")?
+        m.set_extra_f32("f", 0.25)?
+        m.set_extra_f32("zero", -0.0)?
+        m.set_extra_i64("n", 42)?
+        m.set_extra_bool("ok", true)?
+        m.set_extra_str("s", "hi")?
+        m.set_extra_vec3("v3", [1.0, 2.0, 3.0])?
+        m.set_extra_vec4("v4", [1.0, 2.0, 3.0, 4.0])?
+        let raw = m.extras_json()?
+        assert !raw.contains("-0")
+        let parsed = ft_parse_json(raw)
+        assert parsed.is_some()
+        match parsed {
+            .Some(v) => {
+                assert ft_num_f64(v.clone(), "a") == .Some(1.0)
+                assert ft_str_value(v.clone(), "b") == .Some("y")
+                assert ft_bool_value(v.clone(), "c") == .Some(true)
+                assert ft_num_f64(v.clone(), "f") == .Some(0.25)
+                assert ft_num_f64(v.clone(), "zero") == .Some(0.0)
+                assert ft_num_f64(v.clone(), "n") == .Some(42.0)
+                assert ft_bool_value(v.clone(), "ok") == .Some(true)
+                assert ft_str_value(v.clone(), "s") == .Some("hi")
+                assert ft_list_len(v.clone(), "v3") == .Some(3)
+                assert ft_list_len(v.clone(), "v4") == .Some(4)
+            },
+            .None => {},
+        }
+
+        m.remove_extra("a")?
+        let after_remove = ft_parse_json(m.extras_json()?)
+        assert after_remove.is_some()
+        match after_remove {
+            .Some(v) => {
+                assert ft_field(v.clone(), "a").is_none()
+                assert ft_str_value(v.clone(), "b") == .Some("y")
+            },
+            .None => {},
+        }
+
+        m.replace_extras_json("{\"only\":1}")?
+        let replaced = ft_parse_json(m.extras_json()?)
+        assert replaced.is_some()
+        match replaced {
+            .Some(v) => {
+                assert ft_num_f64(v.clone(), "only") == .Some(1.0)
+                assert ft_field(v.clone(), "b").is_none()
+            },
+            .None => {},
+        }
+
+        m.update(pbr(0.2, 0.3, 0.4, 0.7, 0.35))?
+        assert std.f32.abs(m.get_roughness()? - 0.35f32) < 1e-5f32
+        match ft_parse_json(m.extras_json()?) {
+            .Some(v) => assert ft_num_f64(v, "only") == .Some(1.0),
+            .None => assert false,
+        }
+
+        let _ = s.box("ExtrasBox", 0.2, 0.2, 0.2)?.mat(m)?
+        s.export_asset(0u32, ".test-out/extras_roundtrip.glb")?
+        let s2 = Scene.new()?
+        defer s2.close()?
+        let _ = s2.import_asset(".test-out/extras_roundtrip.glb")?
+        let imported = s2.materials()?
+        assert !imported.is_empty()
+        match ft_parse_json(imported[0u64].extras_json()?) {
+            .Some(v) => assert ft_num_f64(v, "only") == .Some(1.0),
+            .None => assert false,
+        }
+        m.clear_extras()?
+        assert m.extras_json()? == "{}"
+
+        let empty_key = try { m.set_extra_f32("", 1.0)?; BA_OK } catch { BaError { status } => status }
+        assert empty_key == BA_INVALID_ARGUMENT
+        let nan_val = try { m.set_extra_f32("bad", std.f32.NAN)?; BA_OK } catch { BaError { status } => status }
+        assert nan_val == BA_INVALID_ARGUMENT
+        let inf_vec = try { m.set_extra_vec3("bad", [0.0, std.f32.INFINITY, 0.0])?; BA_OK } catch { BaError { status } => status }
+        assert inf_vec == BA_INVALID_ARGUMENT
+        let nan_vec4 = try { m.set_extra_vec4("bad", [0.0, 0.0, std.f32.NAN, 0.0])?; BA_OK } catch { BaError { status } => status }
+        assert nan_vec4 == BA_INVALID_ARGUMENT
+        let bad_json = try { m.set_extra_json("[]")?; BA_OK } catch { BaError { status } => status }
+        assert bad_json == BA_INVALID_ARGUMENT
+        let empty_remove = try { m.remove_extra("")?; BA_OK } catch { BaError { status } => status }
+        assert empty_remove == BA_INVALID_ARGUMENT
+        let empty_str = try { m.set_extra_str("", "v")?; BA_OK } catch { BaError { status } => status }
+        assert empty_str == BA_INVALID_ARGUMENT
+        let empty_i64 = try { m.set_extra_i64("", 1)?; BA_OK } catch { BaError { status } => status }
+        assert empty_i64 == BA_INVALID_ARGUMENT
+        let empty_bool = try { m.set_extra_bool("", true)?; BA_OK } catch { BaError { status } => status }
+        assert empty_bool == BA_INVALID_ARGUMENT
+
+        // The existing hollow-cylinder Scene.tube stays distinct from tube_path.
+        let hollow = s.tube("Hollow", 0.5, 0.3, 1.0, 24u32)?
+        let hc = hollow.mesh_counts()?
+        assert hc.verts > 0u64 && hc.tris > 0u64
+        let hb = hollow.bounds()?
+        assert std.f32.abs(hb.min[2u64] + 0.5f32) < 1e-4f32
+        assert std.f32.abs(hb.max[2u64] - 0.5f32) < 1e-4f32
+        s.lint()?
+    }
+}

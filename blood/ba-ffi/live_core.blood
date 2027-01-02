@@ -9128,6 +9128,18 @@ priv fn lc_model_material(m: ba_commands.assets.model.Material, id: u32) -> Mate
     md.sheen_roughness = m.sheen_roughness ?? 0.5f32
     md.specular = m.specular_factor ?? 0.5f32
     md.aniso = m.anisotropy_strength ?? 0.0f32
+    match m.extras.clone() {
+        .Some(ex) => match ba_commands.assets.model.non_empty_extras_object(ex) {
+            .Some(obj) => {
+                md.idprops.insert(
+                    ba_commands.assets.model.GLTF_EXTRAS_IDPROP.clone(),
+                    IdProp.Text { value: ba_commands.jv.encode_sorted(obj) },
+                )
+            }
+            .None => {}
+        }
+        .None => {}
+    }
     md
 }
 
@@ -10203,6 +10215,9 @@ priv fn lc_gltf_import_model_basic(bytes: [u8], stem: str, dir: str) -> Result<b
         }
         if ba_commands.jv.has_non_null(mj.clone(), "doubleSided") {
             m.double_sided = ba_commands.jv.bool_at(mj.clone(), "doubleSided") ?? false
+        }
+        if ba_commands.jv.has_non_null(mj.clone(), "extras") {
+            m.extras = ba_commands.assets.model.non_empty_extras_object(ba_commands.jv.get_or_null(mj.clone(), "extras"))
         }
         model.materials.push(move m)
     }

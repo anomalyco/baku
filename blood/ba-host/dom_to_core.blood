@@ -877,9 +877,14 @@ priv fn dtc_apply_idprops(mut eng: ba_core.dom.NativeEngine, h: ba_core.dom.Hand
         let k = keys[i].clone()
         match idprops.get_cloned(k.clone()) {
             .Some(v) => {
+                let extras_key = k == "gltf2_extras"
                 match eng.idprop_set(h, k, move v) {
                     .Ok(_) => {}
-                    .Err(_) => {}
+                    .Err(e) => {
+                        if extras_key {
+                            return .Err("${ba_core.dom.ShimError.format(e)} | fix: gltf2_extras must be a JSON string")
+                        }
+                    }
                 }
             }
             .None => {}

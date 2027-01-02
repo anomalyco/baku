@@ -211,3 +211,340 @@ pub fn Obj.apply_modifiers(o: Obj) -> Obj needs { Baku } fails { BaError } {
     expect_ok(Baku.mesh_apply_modifiers(o.scene.handle, o.id))?
     o
 }
+/// Options for `Scene.loft`. `cap_start` and `cap_end` default to `caps`.
+@derive(Copy) pub struct LoftOptions {
+    pub caps: bool = true,
+    pub cap_start: Option<bool> = .None,
+    pub cap_end: Option<bool> = .None,
+    pub closed: bool = false,
+}
+/// Options for `Scene.tube_path`. Radius 0 at an end point makes a shared pointed apex.
+pub struct TubeOptions {
+    pub radius: f32 = 0.08,
+    pub radii: Vec<f32> = [],
+    pub radii_xy: Vec<f32> = [],
+    pub segments: u32 = 24u32,
+    pub caps: bool = true,
+    pub closed: bool = false,
+    pub up: Option<[f32; 3]> = .None,
+}
+/// Options for `Scene.sweep_with`. Scale 0 at an end point makes a shared pointed apex.
+pub struct SweepOptions {
+    pub scales: Vec<f32> = [],
+    pub scales_xy: Vec<f32> = [],
+    pub twist_deg: f32 = 0.0,
+    pub twists_deg: Vec<f32> = [],
+    pub caps: bool = true,
+    pub closed: bool = false,
+    pub up: Option<[f32; 3]> = .None,
+}
+/// Options for `Scene.extrude_2d`.
+@derive(Copy) pub struct ExtrudeOptions {
+    pub z0: f32 = 0.0,
+    pub caps: bool = true,
+    pub bevel: f32 = 0.0,
+    pub bevel_segments: u32 = 1u32,
+}
+
+/// One closed XY ring at height `z` with radii `rx` and `ry`. Both 0 returns one
+/// point (a shared apex); both above 0 returns `segments` packed XYZ points.
+pub fn ellipse_ring(z: f32, rx: f32, ry: f32, segments: u32) -> Vec<f32> fails { BaError } {
+    if !std.f32.is_finite(z) {
+        fail BaError { status: BA_INVALID_ARGUMENT, said: "ellipse ring z is ${z} | fix: pass a finite height" }
+    }
+    if !std.f32.is_finite(rx) || rx < 0.0 {
+        fail BaError { status: BA_INVALID_ARGUMENT, said: "ellipse ring rx is ${rx} | fix: pass 0 or a positive finite radius" }
+    }
+    if !std.f32.is_finite(ry) || ry < 0.0 {
+        fail BaError { status: BA_INVALID_ARGUMENT, said: "ellipse ring ry is ${ry} | fix: pass 0 or a positive finite radius" }
+    }
+    if rx == 0.0 && ry == 0.0 {
+        let out = Vec.with_capacity<f32>(3u64)
+        out.push(0.0)
+        out.push(0.0)
+        out.push(z)
+        return out
+    }
+    if (rx == 0.0) != (ry == 0.0) {
+        fail BaError { status: BA_INVALID_ARGUMENT, said: "ellipse ring radii are rx ${rx} and ry ${ry} | fix: pass both 0 for a pointed apex, or both above 0" }
+    }
+    if segments < 3u32 {
+        fail BaError { status: BA_INVALID_ARGUMENT, said: "ellipse ring has ${segments} segments | fix: pass 3 or more" }
+    }
+    let out = Vec.with_capacity<f32>(segments.to_u64() * 3u64)
+    for i in 0u64..segments.to_u64() {
+        let a = std.f64.TAU * i.to_f64() / segments.to_f64()
+        let x = (rx.to_f64() * std.f64.cos(a)).to_f32()
+        let y = (ry.to_f64() * std.f64.sin(a)).to_f32()
+        if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+            fail BaError { status: BA_INVALID_ARGUMENT, said: "ellipse ring at z ${z} is too large to stay finite | fix: use smaller radii" }
+        }
+        out.push(x)
+        out.push(y)
+        out.push(z)
+    }
+    out
+}
+
+priv fn spline_arr_eq(a: [f64; 3], b: [f64; 3]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64]
+}
+
+priv fn spline_eval(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3], t: f64) -> [f64; 3] fails { BaError } {
+    let t2 = t * t
+    let t3 = t2 * t
+    let q: [f64; 3] = [0.0, 0.0, 0.0]
+    for k in 0u64..3u64 {
+        let v = 0.5f64 * (
+            (2.0f64 * p1[k])
+            + (-p0[k] + p2[k]) * t
+            + (2.0f64 * p0[k] - 5.0f64 * p1[k] + 4.0f64 * p2[k] - p3[k]) * t2
+            + (-p0[k] + 3.0f64 * p1[k] - 3.0f64 * p2[k] + p3[k]) * t3
+        )
+        if !std.f64.is_finite(v) {
+            fail BaError { status: BA_INVALID_ARGUMENT, said: "the spline points are too large to stay finite | fix: use smaller coordinates" }
+        }
+        q[k] = v
+    }
+    q
+}
+
+priv fn spline_push(mut out: Vec<f32>, q: [f64; 3], dim: u64) fails { BaError } {
+    for k in 0u64..dim {
+        let v = q[k].to_f32()
+        if !std.f32.is_finite(v) {
+            fail BaError { status: BA_INVALID_ARGUMENT, said: "the spline points are too large to stay finite | fix: use smaller coordinates" }
+        }
+        out.push(v)
+    }
+}
+
+priv fn catmull_rom(pts: [f32], dim: u64, segments: u32, closed: bool) -> Vec<f32> fails { BaError } {
+    if segments < 1u32 {
+        fail BaError { status: BA_INVALID_ARGUMENT, said: "spline has ${segments} segments | fix: pass 1 or more" }
+    }
+    if pts.len() % dim != 0u64 {
+        fail BaError { status: BA_INVALID_ARGUMENT, said: "`points` has ${pts.len()} numbers, which is not a whole number of ${dim}-number points | fix: pass ${dim} numbers per point" }
+    }
+    let raw_n = pts.len() / dim
+    let fpts = Vec.with_capacity<[f64; 3]>(raw_n)
+    for i in 0u64..raw_n {
+        let o = i * dim
+        let x = pts[o].to_f64()
+        let y = pts[o + 1u64].to_f64()
+        let z = if dim == 3u64 { pts[o + 2u64].to_f64() } else { 0.0f64 }
+        if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+            fail BaError { status: BA_INVALID_ARGUMENT, said: "spline point ${i} contains a non-finite coordinate | fix: pass finite coordinates" }
+        }
+        fpts.push([x, y, z])
+    }
+    if closed {
+        if fpts.len() >= 2u64 && spline_arr_eq(fpts[0u64], fpts[fpts.len() - 1u64]) {
+            fpts.truncate(fpts.len() - 1u64)
+        }
+        if fpts.len() < 3u64 {
+            fail BaError { status: BA_INVALID_ARGUMENT, said: "closed spline: provide at least 3 points | fix: pass 3 or more distinct points" }
+        }
+    } else if fpts.len() < 2u64 {
+        fail BaError { status: BA_INVALID_ARGUMENT, said: "spline: provide at least 2 points | fix: pass 2 or more points" }
+    }
+    let n = fpts.len()
+    let total = if closed {
+        std.u64.checked_mul(n, segments.to_u64()) ?? fail BaError { status: BA_INVALID_ARGUMENT, said: "spline: too many output points | fix: lower the point or segment count" }
+    } else {
+        let raw = std.u64.checked_mul(n - 1u64, segments.to_u64()) ?? fail BaError { status: BA_INVALID_ARGUMENT, said: "spline: too many output points | fix: lower the point or segment count" }
+        std.u64.checked_add(raw, 1u64) ?? fail BaError { status: BA_INVALID_ARGUMENT, said: "spline: too many output points | fix: lower the point or segment count" }
+    }
+    if total > std.u32.MAX.to_u64() {
+        fail BaError { status: BA_INVALID_ARGUMENT, said: "spline: output point count overflow | fix: lower the point or segment count" }
+    }
+    let out = Vec.with_capacity<f32>(total * dim)
+    if closed {
+        for i in 0u64..n {
+            let p0 = fpts[(i + n - 1u64) % n]
+            let p1 = fpts[i]
+            let p2 = fpts[(i + 1u64) % n]
+            let p3 = fpts[(i + 2u64) % n]
+            for step in 0u64..segments.to_u64() {
+                let t = step.to_f64() / segments.to_f64()
+                let q = spline_eval(p0, p1, p2, p3, t)?
+                spline_push(mut out, q, dim)?
+            }
+        }
+    } else {
+        for span in 0u64..(n - 1u64) {
+            let p0 = if span == 0u64 { fpts[0u64] } else { fpts[span - 1u64] }
+            let p1 = fpts[span]
+            let p2 = fpts[span + 1u64]
+            let p3 = if span + 2u64 < n { fpts[span + 2u64] } else { fpts[n - 1u64] }
+            for step in 0u64..segments.to_u64() {
+                let t = step.to_f64() / segments.to_f64()
+                let q = spline_eval(p0, p1, p2, p3, t)?
+                spline_push(mut out, q, dim)?
+            }
+        }
+        spline_push(mut out, fpts[n - 1u64], dim)?
+    }
+    out
+}
+
+/// Uniform Catmull-Rom spline through packed XYZ points. Open curves end exactly
+/// on the last point; closed curves drop one trailing duplicate of the first.
+pub fn spline(pts: [f32], segments: u32, closed: bool) -> Vec<f32> fails { BaError } {
+    catmull_rom(pts, 3u64, segments, closed)?
+}
+/// Uniform Catmull-Rom spline through packed XY points.
+pub fn spline_2d(pts: [f32], segments: u32, closed: bool) -> Vec<f32> fails { BaError } {
+    catmull_rom(pts, 2u64, segments, closed)?
+}
+
+/// Loft through rings of packed XYZ points. A 1-point (or all-coincident) end ring
+/// on an open loft collapses to a single shared pointed apex.
+pub fn Scene.loft(s: Scene, name: str, rings: [Vec<f32>], opts: LoftOptions) -> Obj needs { Baku } fails { BaError } {
+    if rings.is_empty() {
+        fail rejected(BA_INVALID_ARGUMENT, "loft '${name}' has no rings | fix: pass two or more rings of finite x, y, z points")
+    }
+    let pts = Vec.new<f32>()
+    let lens = Vec.new<u32>()
+    let total: u64 = 0u64
+    for ri in 0u64..rings.len() {
+        let ring = rings[ri].view_of()
+        if ring.is_empty() {
+            fail rejected(BA_INVALID_ARGUMENT, "loft '${name}' ring ${ri} is empty | fix: pass one apex point or three or more finite x, y, z points")
+        }
+        packed("loft ring", ring.len(), 3u64, "x, y, z")?
+        let count = ring.len() / 3u64
+        if count > std.u32.MAX.to_u64() {
+            fail rejected(BA_INVALID_ARGUMENT, "loft '${name}' ring ${ri} has ${count} points | fix: split it below 4294967296 points")
+        }
+        total = std.u64.checked_add(total, count) ?? fail rejected(BA_INVALID_ARGUMENT, "loft '${name}' point count overflow | fix: use fewer points")
+        lens.push(count.to_u32())
+        for k in 0u64..ring.len() {
+            pts.push(ring[k])
+        }
+    }
+    let flags: u32 = 0u32
+    let cap_start = opts.cap_start ?? opts.caps
+    let cap_end = opts.cap_end ?? opts.caps
+    if cap_start { flags = flags | BA_LOFT_CAP_START }
+    if cap_end { flags = flags | BA_LOFT_CAP_END }
+    if opts.closed { flags = flags | BA_LOFT_CLOSED }
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.scene_loft(s.handle, cstr(name)?, pts.view_of(), std.ffi.CSize.from_u64(total), lens.view_of(), std.ffi.CSize.from_u64(lens.len()), flags, mut id))?
+    }
+    Obj { scene: s, id }
+}
+
+/// Tube around a packed XYZ path. Set `radii` (one per point) or `radii_xy`
+/// (x, y per point); a 0 radius at an end point makes a shared pointed apex.
+pub fn Scene.tube_path(s: Scene, name: str, path: [f32], opts: TubeOptions) -> Obj needs { Baku } fails { BaError } {
+    packed("path", path.len(), 3u64, "x, y, z")?
+    let n = path.len() / 3u64
+    if n == 0u64 {
+        fail rejected(BA_INVALID_ARGUMENT, "tube '${name}' path is empty | fix: pass two or more finite x, y, z points")
+    }
+    if opts.segments < 3u32 {
+        fail rejected(BA_INVALID_ARGUMENT, "tube '${name}' has ${opts.segments} segments | fix: pass 3 or more (24 looks round)")
+    }
+    if !opts.radii.is_empty() && !opts.radii_xy.is_empty() {
+        fail rejected(BA_INVALID_ARGUMENT, "tube '${name}' has both radii and radii_xy | fix: pass one radius list, not both")
+    }
+    let stride: u32 = 0u32
+    if !opts.radii.is_empty() {
+        counted("radii", opts.radii.len(), n, "one radius per path point")?
+        stride = 1u32
+    } else if !opts.radii_xy.is_empty() {
+        counted("radii_xy", opts.radii_xy.len(), n * 2u64, "x and y radii per path point")?
+        stride = 2u32
+    }
+    let radii_opt: Option<[f32]> = if opts.radii.is_empty() { .None } else { .Some { value: opts.radii.view_of() } }
+    let radii_xy_opt: Option<[f32]> = if opts.radii_xy.is_empty() { .None } else { .Some { value: opts.radii_xy.view_of() } }
+    let radii_src = if stride == 2u32 { radii_xy_opt } else { radii_opt }
+    let up_arr: [f32; 3] = match opts.up {
+        .Some(u) => u,
+        .None => [0.0, 0.0, 0.0],
+    }
+    let up_slice: [f32] = up_arr
+    let up_opt: Option<[f32]> = if opts.up.is_some() { .Some { value: up_slice } } else { .None }
+    let flags: u32 = (if opts.caps { BA_SWEEP_CAPS } else { 0u32 }) | (if opts.closed { BA_SWEEP_CLOSED } else { 0u32 })
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.scene_tube_path(s.handle, cstr(name)?, path, std.ffi.CSize.from_u64(n), opts.radius, radii_src, stride, opts.segments, up_opt, flags, mut id))?
+    }
+    Obj { scene: s, id }
+}
+
+/// Sweep a packed XY profile along a packed XYZ path with optional per-point
+/// scales or x/y scales and a constant or per-point twist in degrees.
+pub fn Scene.sweep_with(s: Scene, name: str, profile: [f32], path: [f32], opts: SweepOptions) -> Obj needs { Baku } fails { BaError } {
+    packed("profile", profile.len(), 2u64, "x, y")?
+    packed("path", path.len(), 3u64, "x, y, z")?
+    let n = path.len() / 3u64
+    if !opts.scales.is_empty() && !opts.scales_xy.is_empty() {
+        fail rejected(BA_INVALID_ARGUMENT, "sweep '${name}' has both scales and scales_xy | fix: pass one scale list, not both")
+    }
+    if opts.twist_deg != 0.0 && !opts.twists_deg.is_empty() {
+        fail rejected(BA_INVALID_ARGUMENT, "sweep '${name}' has both twist_deg and twists_deg | fix: pass a total twist_deg or per-point twists_deg, not both")
+    }
+    let stride: u32 = 0u32
+    if !opts.scales.is_empty() {
+        counted("scales", opts.scales.len(), n, "one scale per path point")?
+        stride = 1u32
+    } else if !opts.scales_xy.is_empty() {
+        counted("scales_xy", opts.scales_xy.len(), n * 2u64, "x and y scales per path point")?
+        stride = 2u32
+    }
+    if !opts.twists_deg.is_empty() {
+        counted("twists_deg", opts.twists_deg.len(), n, "one twist in degrees per path point")?
+    }
+    let scales_opt: Option<[f32]> = if opts.scales.is_empty() { .None } else { .Some { value: opts.scales.view_of() } }
+    let scales_xy_opt: Option<[f32]> = if opts.scales_xy.is_empty() { .None } else { .Some { value: opts.scales_xy.view_of() } }
+    let scales_src = if stride == 2u32 { scales_xy_opt } else { scales_opt }
+    let twists_opt: Option<[f32]> = if opts.twists_deg.is_empty() { .None } else { .Some { value: opts.twists_deg.view_of() } }
+    let up_arr: [f32; 3] = match opts.up {
+        .Some(u) => u,
+        .None => [0.0, 0.0, 0.0],
+    }
+    let up_slice: [f32] = up_arr
+    let up_opt: Option<[f32]> = if opts.up.is_some() { .Some { value: up_slice } } else { .None }
+    let flags: u32 = (if opts.caps { BA_SWEEP_CAPS } else { 0u32 }) | (if opts.closed { BA_SWEEP_CLOSED } else { 0u32 })
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.scene_sweep_with(s.handle, cstr(name)?, profile, std.ffi.CSize.from_u64(profile.len() / 2u64), path, std.ffi.CSize.from_u64(n), scales_src, stride, opts.twist_deg, twists_opt, up_opt, flags, mut id))?
+    }
+    Obj { scene: s, id }
+}
+
+/// Extrude a packed XY outline from `z0` by `depth` with optional packed XY hole
+/// rings and an optional edge bevel.
+pub fn Scene.extrude_2d(s: Scene, name: str, outline: [f32], holes: [Vec<f32>], depth: f32, opts: ExtrudeOptions) -> Obj needs { Baku } fails { BaError } {
+    packed("outline", outline.len(), 2u64, "x, y")?
+    let hole_pts = Vec.new<f32>()
+    let hole_lens = Vec.new<u32>()
+    let total_holes: u64 = 0u64
+    for hi in 0u64..holes.len() {
+        let hole = holes[hi].view_of()
+        if hole.is_empty() {
+            fail rejected(BA_INVALID_ARGUMENT, "extrude '${name}' hole ${hi} is empty | fix: pass three or more finite x, y points")
+        }
+        packed("hole", hole.len(), 2u64, "x, y")?
+        let count = hole.len() / 2u64
+        if count > std.u32.MAX.to_u64() {
+            fail rejected(BA_INVALID_ARGUMENT, "extrude '${name}' hole ${hi} has ${count} points | fix: split it below 4294967296 points")
+        }
+        total_holes = std.u64.checked_add(total_holes, count) ?? fail rejected(BA_INVALID_ARGUMENT, "extrude '${name}' hole point count overflow | fix: use fewer points")
+        hole_lens.push(count.to_u32())
+        for k in 0u64..hole.len() {
+            hole_pts.push(hole[k])
+        }
+    }
+    let holes_opt: Option<[f32]> = if holes.is_empty() { .None } else { .Some { value: hole_pts.view_of() } }
+    let lens_opt: Option<[u32]> = if holes.is_empty() { .None } else { .Some { value: hole_lens.view_of() } }
+    let flags: u32 = if opts.caps { BA_EXTRUDE_CAPS } else { 0u32 }
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.scene_extrude_2d(s.handle, cstr(name)?, outline, std.ffi.CSize.from_u64(outline.len() / 2u64), holes_opt, std.ffi.CSize.from_u64(total_holes), lens_opt, std.ffi.CSize.from_u64(holes.len()), opts.z0, depth, opts.bevel, opts.bevel_segments, flags, mut id))?
+    }
+    Obj { scene: s, id }
+}

@@ -904,6 +904,10 @@ priv fn read_material(mut model: ba_commands.assets.model.Model, mut e: ba_comma
     }
     mat.alpha_cutoff = md.alpha_threshold
     mat.double_sided = !md.use_backface_culling
+    match md.idprops.get_cloned(ba_commands.assets.model.GLTF_EXTRAS_IDPROP) {
+        .Some(v) => mat.extras = ba_commands.assets.model.parse_extras_idprop(v)
+        .None => {}
+    }
     if md.use_nodes {
         let tree = md.node_tree.clone()
         match find_node_idx_by_bl(tree, "ShaderNodeBsdfPrincipled") {
@@ -3299,6 +3303,16 @@ priv fn create_materials(mut e: ba_commands.dom.NativeEngine, model: ba_commands
         }
         mdata.alpha_threshold = mat.alpha_cutoff
         mdata.use_backface_culling = !mat.double_sided
+        match mat.extras.clone() {
+            .Some(ex) => match ba_commands.assets.model.non_empty_extras_object(ex) {
+                .Some(obj) => {
+                    let encoded = ba_commands.jv.encode_sorted(obj)
+                    mdata.idprops.insert(ba_commands.assets.model.GLTF_EXTRAS_IDPROP.clone(), ba_commands.jv.str_v(encoded))
+                }
+                .None => {}
+            }
+            .None => {}
+        }
         let tree_id = alloc_id(mut e)
         let tree = build_material_tree(tree_id, mat, image_names, clone_names, srgb_used, mut warnings)
         mdata.node_tree = move tree

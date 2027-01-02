@@ -3,6 +3,9 @@ namespace ba_commands.assets.model
 
 pub const IDENTITY: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
 
+/// Canonical material IDProperty name holding glTF material extras as a JSON object string.
+pub const GLTF_EXTRAS_IDPROP: str = "gltf2_extras"
+
 @derive(Copy)
 pub struct UvTransform {
     pub offset: [f32; 2]
@@ -69,6 +72,7 @@ pub struct Material {
     pub iridescence_thickness_min: Option<f32>
     pub iridescence_thickness_max: Option<f32>
     pub dispersion: Option<f32>
+    pub extras: Option<std.json.Value> = .None
 }
 
 pub fn Material.default_mat(name: str) -> Material {
@@ -122,7 +126,32 @@ pub fn Material.default_mat(name: str) -> Material {
         iridescence_ior: .None,
         iridescence_thickness_min: .None,
         iridescence_thickness_max: .None,
-        dispersion: .None
+        dispersion: .None,
+        extras: .None
+    }
+}
+
+/// Keep only a non-empty JSON object as glTF material extras.
+pub fn non_empty_extras_object(v: std.json.Value) -> Option<std.json.Value> {
+    if v.clone() is .Object { keys, values: _ } {
+        if keys.len() > 0u64 {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Parse the gltf2_extras IDProperty (JSON string or object) into a non-empty object.
+pub fn parse_extras_idprop(v: std.json.Value) -> Option<std.json.Value> {
+    match v.clone() {
+        .Str { value: s } => {
+            match ba_commands.jv.parse(s) {
+                .Ok(parsed) => return non_empty_extras_object(parsed)
+                .Err(_) => return .None
+            }
+        }
+        .Object { keys: _, values: _ } => return non_empty_extras_object(v)
+        _ => return .None
     }
 }
 

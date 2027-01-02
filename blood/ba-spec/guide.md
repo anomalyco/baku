@@ -138,7 +138,13 @@ Blood API
   Objects & meshes: s.box(name,x,y,z), s.plane(name,x,y), s.sphere(name,r,n),
     s.cylinder(name,r,h,segs), s.cone(name,r,h,segs), s.tube(name,outer,inner,h,segs),
     s.rounded_box(name,x,y,z,radius,segs), s.mesh(name,xyz,indices), s.lathe(name,rz,segs,closed),
-    s.sweep(name,xy,xyz). Transforms: o.at(x,y,z), o.rot(rx,ry,rz), o.scale(sx,sy,sz),
+    s.sweep(name,xy,xyz), s.loft(name,rings,LoftOptions{caps,cap_start,cap_end,closed}),
+    s.tube_path(name,path,TubeOptions{radius,radii,radii_xy,segments,caps,closed,up}),
+    s.sweep_with(name,xy,xyz,SweepOptions{scales,scales_xy,twist_deg,twists_deg,caps,closed,up}),
+    s.extrude_2d(name,outline,holes,depth,ExtrudeOptions{z0,caps,bevel,bevel_segments});
+    baku.spline(xyz,segs,closed), baku.spline_2d(xy,segs,closed), baku.ellipse_ring(z,rx,ry,segs)
+    (0 radius/scale or a 1-point end ring makes a shared pointed apex; s.tube stays the hollow cylinder).
+    Transforms: o.at(x,y,z), o.rot(rx,ry,rz), o.scale(sx,sy,sz),
     o.move_by(dx,dy,dz), o.rotate_by(rx,ry,rz), o.on(target), o.place_on(target), o.align_to(...).
     Modeling/LOD: o.bevel(width,segs), o.subdivide(cuts,smoothness), o.solidify(thickness,offset),
     o.subsurf(levels), o.mirror(axis,about), o.array(count,offset), o.boolean("difference"|"union"|"intersect",other),
@@ -154,7 +160,9 @@ Blood API
   Materials & images: let m = s.material("Steel", baku.pbr(r,g,b,metallic,roughness))?;
     m.set_base_color(r,g,b), m.set_metallic(v), m.set_roughness(v), m.set_emission(r,g,b,strength),
     m.set_ior(v), m.set_subsurface(v), m.albedo_map(path), m.normal_map(path,strength),
-    m.roughness_map(path), m.metallic_map(path), m.emission_map(path), m.uv_scale(u,v), m.update(spec).
+    m.roughness_map(path), m.metallic_map(path), m.emission_map(path), m.uv_scale(u,v), m.update(spec),
+    m.set_extra_json(json) (merges), m.replace_extras_json(json), m.clear_extras(), m.remove_extra(key),
+    m.extras_json(), m.set_extra_f32/i64/bool/str/vec3/vec4(key, v) persist in .blend/.glb/.gltf.
     o.material_slots(), o.set_material_slot(idx, mat), o.clear_material_slot(idx), o.clear_materials().
     Images: s.image_load(path, colorspace), s.image_from_rgba8(...), s.image_from_rgba32f(...),
     s.image_udim("Tiles",[baku.Tile { number: 1001, image: a }], baku.ColorSpace {})?,
@@ -473,7 +481,12 @@ shape
   let low = body.decimate(0.35)?.remesh(0.01)?.merge_by_distance(0.0002)?.recalc_normals(false)?
   body.join([low])?.apply_modifiers()?; body.poly_count()?; body.mesh_counts()?; body.bounds()?
   Primitives: s.box, s.plane, s.sphere, s.cylinder, s.cone, s.tube, s.rounded_box, s.mesh,
-  s.lathe, s.sweep; transforms o.at, o.rot, o.scale, o.move_by, o.rotate_by, o.on, o.place_on,
+  s.lathe, s.sweep; s.loft(name,rings,LoftOptions{caps,cap_start,cap_end,closed}),
+  s.tube_path(name,path,TubeOptions{radius,radii,radii_xy,segments,caps,closed,up}),
+  s.sweep_with(name,xy,xyz,SweepOptions{scales,scales_xy,twist_deg,twists_deg,caps,closed,up}),
+  s.extrude_2d(name,outline,holes,depth,ExtrudeOptions{z0,caps,bevel,bevel_segments});
+  baku.spline(xyz,segs,closed), baku.spline_2d(xy,segs,closed), baku.ellipse_ring(z,rx,ry,segs).
+  transforms o.at, o.rot, o.scale, o.move_by, o.rotate_by, o.on, o.place_on,
   o.align_to. CSG o.boolean("difference"|"union"|"intersect", cutter), o.boolean_op, o.bevel,
   o.subdivide, o.solidify, o.subsurf, o.mirror, o.array, o.smooth, o.flat, o.remesh, o.decimate.
   UVs: o.uv_layers(), o.uv_add("Lightmap"), o.uv_remove(name), o.uv_set_active("Lightmap"),
