@@ -1,11 +1,11 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-Builds ba and ba-daemon for Windows x64, stamped with RELEASE_VERSION (BAKU_VERSION), and packs
-them with the native bundle from BAKU_NATIVE_DIR (<prefix> from tools/ci-build-native.ps1) as one
+Builds the unified ba.exe for Windows x64, stamped with RELEASE_VERSION (BAKU_VERSION), and packs
+it with the native bundle from BAKU_NATIVE_DIR (<prefix> from tools/ci-build-native.ps1) as one
 relocatable prefix:
 
-  bin/ba.exe, bin/ba-daemon.exe   executables
+  bin/ba.exe                      single executable (includes `ba daemon serve`, static ba-ffi)
   bin/*.dll                       FFmpeg 8 and MSVC CRT runtime DLLs beside the executables
   lib/cycles/                     the standalone ba-cycles-worker.exe with its own DLLs, kernels
                                   and colour management
@@ -24,10 +24,10 @@ colour management, denoiser plugin or GPU kernels, holds a Blender shared librar
 contains non-x64 PE files or unresolved imports, and when the package carries CPython at all: no
 .dll or .exe anywhere in the package may import python3*.dll or export a CPython/boost::python
 symbol, and no .py, .pyc, .pyo, python directory or __pycache__ may exist (only the SPDX
-Python-2.0.txt license text is exempt). Nothing inspected never passes: fewer than six PE files is
-a failure. It runs the staged ba, ba-daemon and ba-cycles-worker with PATH reduced to the system
-directories, so only the package's own copies resolve, and checks the version ba and ba-daemon
-report.
+Python-2.0.txt license text is exempt). Nothing inspected never passes: fewer than five PE files is
+a failure. It runs the staged ba (including `ba daemon serve --help`) and ba-cycles-worker with
+PATH reduced to the system directories, so only the package's own copies resolve, and checks the
+version ba and `ba daemon serve` report.
 
 Every dumpbin call captures its output first and checks the producer's exit status on its own: a
 failed dump is a failed gate, never "no symbols". -VerifyGates [known-python-dll] runs the gate's
@@ -37,7 +37,7 @@ and symbol/dependency matchers, plus an optional known-Python DLL when passed or
 BA_PYTHON_CONTROL).
 
 CI signs between building and packing: -StageOnly leaves <out>/stage/<name>/ unsigned and
-prints it; sign the staged files that need it (bin/ba.exe, bin/ba-daemon.exe), then -Pack
+prints it; sign the staged files that need it (bin/ba.exe, lib/edit/ba_media.dll, lib/cycles/ba-cycles-worker.exe), then -Pack
 re-verifies and zips the tree. A plain run does both, staging in a temp dir. Works in Windows
 PowerShell 5.1 and pwsh 7.
 
@@ -69,7 +69,7 @@ tools/release-build.ps1 C:\dist
 
 .EXAMPLE
 tools/release-build.ps1 C:\dist -StageOnly
-# sign C:\dist\stage\baku-0.4.30-windows-x64\bin\ba.exe and ba-daemon.exe
+# sign C:\dist\stage\baku-0.4.30-windows-x64\bin\ba.exe (plus ba_media.dll and ba-cycles-worker.exe)
 tools/release-build.ps1 C:\dist -Pack
 
 .EXAMPLE
@@ -216,6 +216,23 @@ function Get-BinaryFindings([string] $Package, [System.Collections.Generic.List[
     return $checked
 }
 
+# The CLI bundle ships one unified ba.exe (with blood/ba-daemon and blood/ba-ffi linked statically).
+# Neither a separate ba-daemon binary nor ba_ffi.dll / ba_ffi.dll.lib may appear in it.
+function Get-FfiFindings([string] $Package, [System.Collections.Generic.List[string]] $Findings) {
+    $stray = @(Get-ChildItem -LiteralPath $Package -Recurse -Force -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -like 'ba_ffi.*' -or $_.Name -like 'libba_ffi*'
+        })
+    foreach ($item in $stray) {
+        $Findings.Add("unexpected SDK library in CLI package: $($item.FullName.Substring($Package.Length + 1))")
+    }
+    $strayDaemon = @(Get-ChildItem -LiteralPath $Package -Recurse -Force -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -eq 'ba-daemon' -or $_.Name -like 'ba-daemon.*'
+        })
+    foreach ($item in $strayDaemon) {
+        $Findings.Add("unexpected separate daemon binary in CLI package: $($item.FullName.Substring($Package.Length + 1))")
+    }
+}
+
 # No Python payload anywhere: no interpreter directory, no Python source or caches. The single
 # exemption is the SPDX license text.
 function Get-PayloadFindings([string] $Package, [System.Collections.Generic.List[string]] $Findings) {
@@ -298,35 +315,24 @@ function Get-CyclesFindings([string] $Dir, [System.Collections.Generic.List[stri
 # The gates: required files and the skill, the vendored ufbx license, lib\edit\ba_media.dll,
 # lib\cycles (worker, OCIO, OIDN CPU plugin, GPU kernels and self-contained PE closure), the
 # imports of every binary in bin/ (present in bin/ or on Windows, never a path, and the MSVC
-# runtime app-local), the Python-free gate over the whole package, and the version ba, ba-daemon
-# and ba-cycles-worker report when only the system directories are on PATH.
+# runtime app-local), the Python-free gate over the whole package, and the version ba, `ba daemon
+# serve` and ba-cycles-worker report when only the system directories are on PATH.
 function Test-Package([string] $Package, [string] $Version) {
     $bin = [IO.Path]::Combine($Package, 'bin')
     $bad = New-Object System.Collections.Generic.List[string]
     # Both -StageOnly and -Pack must reject an absent, stale or invalid edit DLL.
     Test-EditCodecs $Package
 
-    foreach ($relative in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'bin/ba.exe', 'bin/ba-daemon.exe',
-            'bin/ba_ffi.dll', 'lib/edit/ba_media.dll', 'lib/license/ufbx-write-LICENSE.txt',
+    foreach ($relative in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'bin/ba.exe',
+            'lib/edit/ba_media.dll', 'lib/license/ufbx-write-LICENSE.txt',
             'lib/license/LICENSE-DejaVu.txt', 'lib/license/THIRD_PARTY_NOTICES.md',
             'skills/baku/SKILL.md', 'bindings/blood/film.blood')) {
-        if (-not (Test-Path -LiteralPath ([IO.Path]::Combine($Package, $relative)) -PathType Leaf)) {
+        $item = Get-Item -LiteralPath ([IO.Path]::Combine($Package, $relative)) -ErrorAction SilentlyContinue
+        if (-not $item -or $item.PSIsContainer -or $item.Length -eq 0) {
             $bad.Add("no $relative")
         }
     }
-    $ffiDll = [IO.Path]::Combine($bin, 'ba_ffi.dll')
-    if (Test-Path -LiteralPath $ffiDll -PathType Leaf) {
-        $ffiExports = & dumpbin.exe /nologo /exports $ffiDll
-        if ($LASTEXITCODE -ne 0) {
-            $bad.Add('dumpbin /exports failed on bin/ba_ffi.dll')
-        } else {
-            foreach ($symbol in 'ba_last_error', 'ba_scene_new', 'ba_host_api', 'ba_host_lookup') {
-                if (!($ffiExports -cmatch "^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+$symbol(\s+=\s+$symbol)?\s*$")) {
-                    $bad.Add("bin/ba_ffi.dll is missing export $symbol")
-                }
-            }
-        }
-    }
+    Get-FfiFindings $Package $bad
     foreach ($relative in @('lib/cycles', 'lib/edit')) {
         if (-not (Test-Path -LiteralPath ([IO.Path]::Combine($Package, $relative)) -PathType Container)) {
             $bad.Add("no $relative")
@@ -356,7 +362,7 @@ function Test-Package([string] $Package, [string] $Version) {
         foreach ($line in $headers) {
             $import = $line.Trim()
             if ($import -match '^Dump of file ' -or $import -notmatch '\.dll$') { continue }
-            if ($import -match '^(lib)?(baku|bf_|blender|python|usd_)|[\\/:]') {
+            if ($import -match '^(lib)?(ba_ffi|baku|bf_|blender|python|usd_)|[\\/:]') {
                 $bad.Add("$($file.Name) imports $import")
             } elseif (!(Test-Path -LiteralPath "$bin\$import" -PathType Leaf) -and
                     ($import -match '^(vcruntime|msvcp|concrt|vccorlib|vcomp)\d' -or !(Test-SystemDll $import))) {
@@ -376,8 +382,8 @@ function Test-Package([string] $Package, [string] $Version) {
     # The Python-free gate: every PE file in the package and the whole tree.
     $peChecked = Get-BinaryFindings $Package $bad
     Get-PayloadFindings $Package $bad
-    if ($peChecked -lt 6) {
-        $bad.Add("only $peChecked PE file(s) inspected in the package (at least 6 required, including ba_media.dll and ba-cycles-worker.exe)")
+    if ($peChecked -lt 5) {
+        $bad.Add("only $peChecked PE file(s) inspected in the package (at least 5 required, including ba_media.dll and ba-cycles-worker.exe)")
     }
 
     $problems = $bad.ToArray()
@@ -391,15 +397,15 @@ function Test-Package([string] $Package, [string] $Version) {
     Write-Output ("No CPython: {0} PE files inspected in the package; lib/cycles and lib/edit/ba_media.dll verified; no python3*.dll import, no CPython/boost::python export, no .py/.pyc/.pyo/python/__pycache__." -f $peChecked)
     Write-Output "Vendored licenses: lib/license/ufbx-write-LICENSE.txt, lib/license/LICENSE-DejaVu.txt, lib/license/THIRD_PARTY_NOTICES.md."
 
-    # The packed binaries, with only the system directories on PATH: ba, ba-daemon and
-    # ba-cycles-worker must resolve all runtime DLLs from the package itself.
+    # The packed binaries, with only the system directories on PATH: ba (CLI and `ba daemon serve`)
+    # and ba-cycles-worker must resolve all runtime DLLs from the package itself.
     $savedPath = $env:PATH
     try {
         $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
         $reported = (& ([IO.Path]::Combine($bin, 'ba.exe')) --version | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { Stop-Build "packed ba --version exited $LASTEXITCODE" }
-        $daemon = (& ([IO.Path]::Combine($bin, 'ba-daemon.exe')) --help | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0) { Stop-Build "packed ba-daemon --help exited $LASTEXITCODE" }
+        $daemon = (& ([IO.Path]::Combine($bin, 'ba.exe')) daemon serve --help | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) { Stop-Build "packed 'ba daemon serve --help' exited $LASTEXITCODE" }
         $workerReport = (& $worker --version --features | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { Stop-Build "packed ba-cycles-worker --version exited $LASTEXITCODE" }
         Write-Output $workerReport
@@ -420,7 +426,7 @@ function Test-Package([string] $Package, [string] $Version) {
     }
     $daemonFirst = ($daemon -split "`r?`n")[0]
     if ($daemonFirst -ne "ba-daemon $Version") {
-        Stop-Build "ba-daemon --help says '$daemonFirst', not ba-daemon $Version"
+        Stop-Build "'ba daemon serve --help' says '$daemonFirst', not ba-daemon $Version"
     }
     Write-Output $reported
 }
@@ -461,6 +467,16 @@ function Invoke-VerifyGates([string] $Control) {
             $failures++
         } else {
             Write-Output ("  ok: 0-byte fake ba.exe, ba-daemon.exe and lib\edit\ba_media.dll rejected ({0} PE finding(s))" -f $findings.Count)
+        }
+        [IO.File]::WriteAllBytes([IO.Path]::Combine($fakeBin, 'ba_ffi.dll'), [byte[]] @())
+        [IO.File]::WriteAllBytes([IO.Path]::Combine($fake, 'lib', 'ba_ffi.dll.lib'), [byte[]] @())
+        $ffiFindings = New-Object System.Collections.Generic.List[string]
+        Get-FfiFindings $fake $ffiFindings
+        if ($ffiFindings.Count -ne 3) {
+            Write-Output ("  FAILED: stray ba_ffi.dll/ba_ffi.dll.lib/ba-daemon.exe produced {0}/3 finding(s)" -f $ffiFindings.Count)
+            $failures++
+        } else {
+            Write-Output '  ok: stray ba_ffi.dll, ba_ffi.dll.lib and ba-daemon.exe rejected from CLI package'
         }
     } finally {
         Remove-Item -LiteralPath $fake -Recurse -Force -ErrorAction SilentlyContinue
@@ -734,24 +750,18 @@ try {
             $savedFrozen = $env:BLOOD_FROZEN
             try {
                 $env:BLOOD_FROZEN = '1'
-                & ([IO.Path]::Combine($PSScriptRoot, 'build-blood-host.ps1')) -Out $hostOut -Blood $bloodBin
+                & ([IO.Path]::Combine($PSScriptRoot, 'build-blood-host.ps1')) -Out $hostOut -Blood $bloodBin -NoLib
                 if ($LASTEXITCODE -ne 0) {
                     Stop-Build "build-blood-host.ps1 failed (exit $LASTEXITCODE)"
                 }
             } finally {
                 $env:BLOOD_FROZEN = $savedFrozen
             }
-            foreach ($file in @('ba.exe', 'ba-daemon.exe', 'ba_ffi.dll')) {
-                $src = [IO.Path]::Combine($hostOut, 'bin', $file)
-                if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
-                    Stop-Build "build-blood-host.ps1 produced no bin\$file"
-                }
-                Copy-Item -LiteralPath $src -Destination ([IO.Path]::Combine($package, 'bin')) -Force
+            $srcBa = [IO.Path]::Combine($hostOut, 'bin', 'ba.exe')
+            if (-not (Test-Path -LiteralPath $srcBa -PathType Leaf)) {
+                Stop-Build 'build-blood-host.ps1 produced no bin\ba.exe'
             }
-            $srcImpLib = [IO.Path]::Combine($hostOut, 'lib', 'ba_ffi.dll.lib')
-            if (Test-Path -LiteralPath $srcImpLib -PathType Leaf) {
-                Copy-Item -LiteralPath $srcImpLib -Destination ([IO.Path]::Combine($package, 'lib')) -Force
-            }
+            Copy-Item -LiteralPath $srcBa -Destination ([IO.Path]::Combine($package, 'bin')) -Force
         } finally {
             if (Test-Path -LiteralPath $bloodTmp) {
                 Remove-Item -LiteralPath $bloodTmp -Recurse -Force -ErrorAction SilentlyContinue

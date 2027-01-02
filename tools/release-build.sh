@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Builds ba and ba-daemon in release mode, stamped with RELEASE_VERSION (BAKU_VERSION), and packs
-# them with the native bundle from BAKU_NATIVE_DIR (<prefix> or <prefix>/lib built by
+# Builds the unified ba binary in release mode, stamped with RELEASE_VERSION (BAKU_VERSION), and
+# packs it with the native bundle from BAKU_NATIVE_DIR (<prefix> or <prefix>/lib built by
 # tools/ci-build-native.sh) as one relocatable prefix:
 #
-#   bin/ba, bin/ba-daemon    pure-Blood executables (tools/build-blood-host.sh); they find
-#                            libba_ffi and sibling runtime assets in ../lib, wherever unpacked
-#   lib/libba_ffi.{so,dylib} unified shared engine library loaded by bin/ba and bin/ba-daemon
+#   bin/ba                   single pure-Blood executable (tools/build-blood-host.sh --no-lib)
+#                            with blood/ba-daemon (`ba daemon serve`) and blood/ba-ffi linked
+#                            statically; finds sibling runtime assets in ../lib wherever unpacked
+#                            (no ba-daemon binary/symlink; libba_ffi ships only in baku-lib SDK)
 #   lib/cycles/              the standalone ba-cycles-worker with its own libraries, GPU kernels
 #                            (or Metal kernel sources on macOS) and colour management
 #   lib/edit/                private FFmpeg 8 runtime (libba_media) loaded by ba edit
@@ -25,7 +26,7 @@
 # .pyc, .pyo, python3* or __pycache__), when the skill is missing, when lib/cycles lacks the
 # worker, its colour management, denoiser plugin or kernels, holds a Blender shared library, or
 # loads a library that is neither the system's nor in lib/cycles/lib, or when the packed
-# `ba --version`, `ba-daemon --help` or `ba-cycles-worker --version`, run from a copy elsewhere,
+# `ba --version`, `ba daemon serve --help` or `ba-cycles-worker --version`, run from a copy elsewhere,
 # fails or doesn't name the version.
 #
 # Every symbol/dependency check captures the producer's output and checks its exit status before
@@ -54,8 +55,8 @@ PY_SYM_RE='(^|[[:space:]])(_?Py[A-Z_]|BPY_|PyInit_|boost.*python)'
 PY_DEP_SO_RE='NEEDED.*\[libpython[0-9.]*\.so'
 PY_DEP_DYLIB_RE='libpython[0-9.]*\.dylib|/Python\.framework/'
 BANNED_SO_RE='NEEDED.*\[(libX11|libGLX|libGL\.|libOpenGL)'
-# Exact runtime paths inside the lib tree.
-REQUIRED_LIBS=(libba_ffi edit/libba_media)
+# Exact runtime paths inside the lib tree (libba_ffi ships strictly in the baku-lib SDK).
+REQUIRED_LIBS=(edit/libba_media)
 
 bad=""
 add_bad() {
@@ -94,7 +95,6 @@ check_required_lib() {
   label="${rel}.${ext_}"
   path="${root}/${label}"
   case "${rel}" in
-    libba_ffi)        req='^ba_last_error$ ^ba_scene_new$ ^ba_host_api$ ^ba_host_lookup$' ;;
     edit/libba_media) req='^avcodec_version$ ^avformat_version$ ^avutil_version$' ;;
     *)                req='' ;;
   esac
@@ -116,7 +116,7 @@ check_required_lib() {
   fi
   case "${platform}" in
     darwin-arm64)
-      if [ "$rel" = edit/libba_media ] || [ "$rel" = libba_ffi ]; then
+      if [ "$rel" = edit/libba_media ]; then
         # A cache hit bypasses the codec linker. Reject a wrong-architecture
         # object, an executable or a link even if it exports the same symbols.
         [ ! -L "$path" ] && [ "$(lipo -archs "$path")" = arm64 ] &&
@@ -155,6 +155,18 @@ check_required_binaries() {
   done
 }
 
+# The CLI bundle ships one unified `ba` binary (with blood/ba-daemon and blood/ba-ffi linked
+# statically). Neither a separate ba-daemon binary/symlink nor libba_ffi may appear in it.
+check_no_ffi_lib() {
+  local dir=$1 file
+  while IFS= read -r -d '' file; do
+    add_bad "unexpected SDK library in CLI package: ${file#"$dir"/}"
+  done < <(find "$dir" \( -name 'libba_ffi*' -o -name 'ba_ffi.*' \) -print0 2>/dev/null)
+  while IFS= read -r -d '' file; do
+    add_bad "unexpected separate daemon binary in CLI package: ${file#"$dir"/}"
+  done < <(find "$dir" \( -name 'ba-daemon' -o -name 'ba-daemon.*' \) -print0 2>/dev/null)
+}
+
 # One ELF or Mach-O file. All nm/readelf/otool/ldd output is captured first; the exit status is
 # checked on its own, then the captured text is grepped.
 scan_binary_file() {
@@ -175,7 +187,9 @@ scan_binary_file() {
       n="$(count_matches "$deps" "$PY_DEP_SO_RE")"
       [ "$n" -eq 0 ] || add_bad "$rel links libpython: $(sample_matches "$deps" "$PY_DEP_SO_RE" 2 | tr -s ' ' | tr '\n' ' ')"
       case "$base" in
-        ba|ba-daemon|libba_ffi.*|libba_media.*)
+        ba|libba_media.*)
+          n="$(count_matches "$deps" 'NEEDED.*\[libba_ffi')"
+          [ "$n" -eq 0 ] || add_bad "$rel dynamically links libba_ffi: $(sample_matches "$deps" 'NEEDED.*\[libba_ffi' 2 | tr -s ' ' | tr '\n' ' ')"
           n="$(count_matches "$deps" "$BANNED_SO_RE")"
           [ "$n" -eq 0 ] || add_bad "$rel links X11/GL/OpenGL: $(sample_matches "$deps" "$BANNED_SO_RE" 2 | tr -s ' ' | tr '\n' ' ')"
           case "$deps" in
@@ -204,6 +218,12 @@ scan_binary_file() {
       fi
       n="$(count_matches "$deps" "$PY_DEP_DYLIB_RE")"
       [ "$n" -eq 0 ] || add_bad "$rel links Python: $(sample_matches "$deps" "$PY_DEP_DYLIB_RE" 2 | tr -s ' ' | tr '\n' ' ')"
+      case "$base" in
+        ba|libba_media.*)
+          n="$(count_matches "$deps" 'libba_ffi')"
+          [ "$n" -eq 0 ] || add_bad "$rel dynamically links libba_ffi: $(sample_matches "$deps" 'libba_ffi' 2 | tr -s ' ' | tr '\n' ' ')"
+          ;;
+      esac
       ;;
   esac
 }
@@ -354,17 +374,21 @@ verify_gates() {
   : > "$tmp/lib/__pycache__/mod.cpython-313.pyc"
   : > "$tmp/lib/libpython3.13.so"
   : > "$tmp/bin/python3.13"
+  : > "$tmp/lib/libba_ffi.$(shlib_ext)"
+  : > "$tmp/bin/ba-daemon"
   : > "$tmp/lib/license/spdx/Python-2.0.txt"
   saved="$bad"
   bad=""
   check_required_binaries "$tmp/lib" 2>/dev/null
+  check_no_ffi_lib "$tmp"
   check_cycles_bundle "$tmp/lib/cycles"
   scan_python_payload "$tmp"
   n="$(printf '%s\n' "$bad" | grep -c . || true)"
-  if [ "$n" -ge 9 ]; then
-    echo "  ok: tree scan flags $n expected findings (missing libba_ffi, edit/libba_media, missing lib/cycles + Python payloads)"
+  if [ "$n" -ge 10 ] && [ "$(count_matches "$bad" 'unexpected SDK library in CLI package')" -eq 1 ] && \
+     [ "$(count_matches "$bad" 'unexpected separate daemon binary in CLI package')" -eq 1 ]; then
+    echo "  ok: tree scan flags $n expected findings (missing edit/libba_media, stray libba_ffi/ba-daemon, missing lib/cycles + Python payloads)"
   else
-    echo "  FAILED: tree scan found $n/9 expected findings in the fixture tree" >&2
+    echo "  FAILED: tree scan found $n/10 expected findings in the fixture tree" >&2
     failures=$((failures + 1))
   fi
   if [ "$(count_matches "$bad" 'Python-2\.0\.txt')" -gt 0 ]; then
@@ -396,7 +420,7 @@ verify_gates() {
     echo "  FAILED: 0-byte libraries produced only $n/$required required-library findings" >&2
     failures=$((failures + 1))
   else
-    echo "  ok: all $required empty .$fake_ext libraries rejected (libba_ffi, edit/libba_media)"
+    echo "  ok: all $required empty .$fake_ext libraries rejected (edit/libba_media)"
   fi
   rm -rf "$fake"
 
@@ -505,21 +529,19 @@ name="baku-$v-$platform"
 # as committed and the commit stamp clean.
 cd "$root"
 if [ "$platform" = linux-x64 ]; then
-  # tools/build-blood-host.sh uses patchelf to set $ORIGIN/../lib so bin/ba and bin/ba-daemon
-  # resolve lib/libba_ffi.so without a bin/lib -> ../lib symlink (which the symlink gate rejects).
+  # tools/build-blood-host.sh uses patchelf as a fallback to ensure $ORIGIN/../lib RUNPATH.
   command -v patchelf >/dev/null 2>&1 || die "patchelf is required on Linux to set \$ORIGIN/../lib rpath"
 fi
 
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 host="$stage/blood-host"
-BAKU_VERSION="$v" BLOOD_FROZEN=1 "$root/tools/build-blood-host.sh" --strip --out "$host"
+BAKU_VERSION="$v" BLOOD_FROZEN=1 "$root/tools/build-blood-host.sh" --strip --no-lib --out "$host"
 
 pkg="$stage/$name"
 mkdir -p "$pkg/bin" "$pkg/lib"
-cp "$host/bin/ba" "$host/bin/ba-daemon" "$pkg/bin/"
+cp "$host/bin/ba" "$pkg/bin/"
 cp -a "$native/." "$pkg/lib/"
-cp "$host/lib/libba_ffi.$(shlib_ext)" "$pkg/lib/"
 if [ -n "${BAKU_BLOOD_CYCLES_WORKER:-}" ]; then
   [ -f "$BAKU_BLOOD_CYCLES_WORKER" ] && [ -x "$BAKU_BLOOD_CYCLES_WORKER" ] && is_binary "$BAKU_BLOOD_CYCLES_WORKER" ||
     die "BAKU_BLOOD_CYCLES_WORKER is missing or not an executable binary: $BAKU_BLOOD_CYCLES_WORKER"
@@ -554,6 +576,7 @@ cp -R "$root/bindings/blood/examples" "$pkg/bindings/blood/examples"
 [ -s "$pkg/lib/license/ufbx-write-LICENSE.txt" ] || add_bad "no lib/license/ufbx-write-LICENSE.txt"
 [ -s "$pkg/lib/license/LICENSE-DejaVu.txt" ] || add_bad "no lib/license/LICENSE-DejaVu.txt"
 [ -s "$pkg/lib/license/THIRD_PARTY_NOTICES.md" ] || add_bad "no lib/license/THIRD_PARTY_NOTICES.md"
+[ -s "$pkg/LICENSE" ] || add_bad "no LICENSE"
 [ -s "$pkg/THIRD_PARTY_NOTICES.md" ] || add_bad "no THIRD_PARTY_NOTICES.md"
 # Links stay inside the package (a repeated local install can leave absolute self-links).
 while IFS= read -r link; do
@@ -615,20 +638,16 @@ fi
 
 # A package that produced no binaries (or fewer than its executables, Cycles worker/plugin and
 # required libraries) must never pass: zero inspected is a failure, not "nothing to complain about".
-minimum=$((4 + ${#REQUIRED_LIBS[@]}))
+minimum=$((3 + ${#REQUIRED_LIBS[@]}))
 if [ "$platform" = linux-x64 ]; then
   [ "$elves" -ge "$minimum" ] || add_bad "only $elves ELF files inspected (at least $minimum required)"
 else
   [ "$machos" -ge "$minimum" ] || add_bad "only $machos Mach-O files inspected (at least $minimum required)"
 fi
 
-if [ "$platform" = darwin-arm64 ]; then
-  ffi_id="$(otool -D "$pkg/lib/libba_ffi.dylib" | tail -n 1)"
-  [ "$ffi_id" = "@rpath/libba_ffi.dylib" ] || add_bad "lib/libba_ffi.dylib install name is '$ffi_id', expected '@rpath/libba_ffi.dylib'"
-fi
-
-# Required libraries, Python-free payload scan, and the standalone Cycles worker bundle.
+# Required libraries, no stray SDK libba_ffi, Python-free payload scan, and the standalone Cycles worker bundle.
 check_required_binaries "$pkg/lib"
+check_no_ffi_lib "$pkg"
 scan_python_payload "$pkg"
 check_cycles_bundle "$pkg/lib/cycles"
 gate_accepts || die "the package failed the release gates:$(printf '\n%s' "$bad" | sed -n '1,40p')"
@@ -638,15 +657,14 @@ if [ "$platform" = linux-x64 ]; then
   echo "  no Python/boost::python symbols or libpython dependencies, required libraries present."
   echo "Cycles kernels: $(find "$pkg/lib/cycles/lib" -name 'kernel_*' -type f | wc -l) files in lib/cycles/lib."
   readelf -d "$pkg/bin/ba" | grep -E 'RUNPATH|RPATH' || true
-  readelf -d "$pkg/bin/ba-daemon" | grep -E 'RUNPATH|RPATH' || true
 else
   echo "Checked $machos Mach-O files: search paths relative, links only the system and the package,"
   echo "  no Python/boost::python symbols or Python.framework/libpython, required libraries present."
-  otool -l "$pkg/bin/ba-daemon" | grep -A2 LC_RPATH || true
+  otool -l "$pkg/bin/ba" | grep -A2 LC_RPATH || true
 fi
 echo "No CPython: no python directory, no libpython, no .py/.pyc/.pyo/python3*/__pycache__; vendored licenses included."
 
-# The packed ba, ba-daemon and ba-cycles-worker, run from a copy at another path with nothing
+# The packed ba (CLI and `ba daemon serve`) and ba-cycles-worker, run from a copy at another path with nothing
 # inherited: no LD_LIBRARY_PATH/DYLD_*, no builder's HOME. They must resolve their runtime from
 # the copy alone and report exactly this release.
 moved="$stage/moved"
@@ -667,12 +685,12 @@ case "$reported" in
   *) die "ba --version says '$reported', not 'ba $v ...'" ;;
 esac
 rc=0
-daemon_reported="$(env -i PATH=/usr/bin:/bin HOME="$moved/home" "$moved/$name/bin/ba-daemon" --help 2>&1)" || rc=$?
+daemon_reported="$(env -i PATH=/usr/bin:/bin HOME="$moved/home" "$moved/$name/bin/ba" daemon serve --help 2>&1)" || rc=$?
 if [ "$rc" -ne 0 ]; then
-  die "the packed ba-daemon does not run from $moved/$name in an empty environment (rc $rc): $(printf '%s' "$daemon_reported" | sed -n '1,3p' | tr '\n' ' ')"
+  die "the packed 'ba daemon serve --help' does not run from $moved/$name in an empty environment (rc $rc): $(printf '%s' "$daemon_reported" | sed -n '1,3p' | tr '\n' ' ')"
 fi
 [ "$(printf '%s\n' "$daemon_reported" | sed -n '1p')" = "ba-daemon $v" ] ||
-  die "ba-daemon --help did not start with 'ba-daemon $v'"
+  die "'ba daemon serve --help' did not start with 'ba-daemon $v'"
 rc=0
 reported="$(env -i PATH=/usr/bin:/bin HOME="$moved/home" "$moved/$name/lib/cycles/ba-cycles-worker" --version --features 2>&1)" || rc=$?
 if [ "$rc" -ne 0 ]; then

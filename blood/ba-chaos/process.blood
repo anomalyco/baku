@@ -672,7 +672,7 @@ pub fn proc_broker_for(rt: str, lock_name: str, role_flag: str) -> Option<u32> n
                 continue
             }
             let text = proc_cmdline(pid)?
-            if std.text.contains(text, "ba-daemon") && std.text.contains(text, role_flag) {
+            if ((std.text.contains(text, "daemon serve") || std.text.contains(text, "daemon\0serve")) || std.text.contains(text, "ba-daemon")) && std.text.contains(text, role_flag) {
                 if owner is .Some(_) {
                     fail cerr("ambiguous ${lock_name} owner")
                 }
@@ -754,7 +754,7 @@ pub fn proc_session_pid(rt: str, session: str) -> Option<u32> needs { ChaosOs } 
             continue
         }
         let desc = proc_cmdline(pid)?
-        if std.text.contains(desc, "ba-daemon") {
+        if (std.text.contains(desc, "daemon serve") || std.text.contains(desc, "daemon\0serve")) || std.text.contains(desc, "ba-daemon") {
             return .Some(pid)
         }
     }

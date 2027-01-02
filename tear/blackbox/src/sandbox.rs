@@ -311,10 +311,12 @@ impl Sandbox {
         self.command(&self.bins.ba)
     }
 
-    /// Build a scrubbed `ba-daemon` [`Command`].
+    /// Build a scrubbed `ba daemon serve` [`Command`].
     #[must_use]
     pub fn daemon_cmd(&self) -> Command {
-        self.command(&self.bins.daemon)
+        let mut cmd = self.command(&self.bins.daemon);
+        cmd.args(["daemon", "serve"]);
+        cmd
     }
 
     /// Run `ba <args...>` with the sandbox's default timeout.

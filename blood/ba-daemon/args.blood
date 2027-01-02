@@ -139,7 +139,7 @@ pub fn validate_extension_id(id: str) -> Option<str> {
 /// Exact usage text matching `crates/ba-daemon/src/main.rs::usage()` (with default `farm` feature).
 pub fn usage_text(version: str) -> str {
     let out = "ba-daemon ${version}\n\n"
-    out.push("Usage: ba-daemon [OPTIONS]\n\n")
+    out.push("Usage: ba daemon serve [OPTIONS]\n\n")
     out.push("Options:\n")
     out.push("--no-default-extensions   Disable all bundled extensions\n")
     out.push("--disable-extension ID    Disable an extension (repeatable)\n")
@@ -158,7 +158,7 @@ pub fn usage_text(version: str) -> str {
     out.push("--max-jobs N             Finished jobs kept for job.list (default 256)\n")
     out.push("--log-level LEVEL        trace|debug|info|warn|error\n")
     out.push("-h, --help               Show this help\n\n")
-    out.push("\nFarm broker: ba-daemon (--farm-home | --farm-worker) --resume [OPTIONS]\n")
+    out.push("\nFarm broker: ba daemon serve (--farm-home | --farm-worker) --resume [OPTIONS]\n")
     out.push("--edit-project DIR       Allow an absolute project directory (repeat to replace the policy list)\n")
     out.push("--read-only              Disable remote project writes for this run\n")
     out.push("--cpu                    Use CPU only (worker only)\n")

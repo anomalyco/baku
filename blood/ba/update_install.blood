@@ -558,11 +558,10 @@ pub fn updi_validate(root: str, version: str) -> Result<(), str>
     }
     let suffix = updi_binary("")
     let cli = std.path.join(std.path.join(root.clone(), "bin"), "ba${suffix}")
-    let daemon = std.path.join(std.path.join(root.clone(), "bin"), "ba-daemon${suffix}")
     let worker = std.path.join(std.path.join(std.path.join(root.clone(), "lib"), "cycles"), "ba-cycles-worker${suffix}")
     let lic = std.path.join(root.clone(), "LICENSE")
     let skill = std.path.join(std.path.join(std.path.join(root.clone(), "skills"), "baku"), "SKILL.md")
-    let files = [cli.clone(), daemon, worker.clone(), lic, skill]
+    let files = [cli.clone(), worker.clone(), lic, skill]
     let cli_parent = updi_parent(cli.clone())
     for path in files {
         let st = ba_supervisor.sos_lstat(path.clone())
@@ -1122,7 +1121,7 @@ pub fn updi_apply(opts: UpdOptions, release: UpdRelease, http: UpdHttp, previous
     let commands = updi_tempdir_in(opts.bin.clone(), ".upd-")?
     defer { let _ = ba_supervisor.sos_remove_tree(commands.clone()) }
     let links = Vec.new<(str, str)>()
-    for name in ["ba", "ba-daemon"] {
+    for name in ["ba"] {
         match updi_command_link(opts.bin.clone(), prefix.clone(), name, commands.clone()) {
             .Ok(.Some(pair)) => links.push(pair)
             .Ok(.None) => {}

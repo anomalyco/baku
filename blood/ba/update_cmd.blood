@@ -494,7 +494,7 @@ pub fn upd_add_notes(mut receipt: std.json.Value, entries: Vec<(str, str)>, note
 // ---------------- farm upgrade acknowledgement ----------------
 
 priv fn upd_farm_prefix(exe: str) -> Option<str> {
-    let daemon_name = if std.os.windows() { "ba-daemon.exe" } else { "ba-daemon" }
+    let daemon_name = if std.os.windows() { "ba.exe" } else { "ba" }
     if upd_base_name(exe.clone()) != daemon_name {
         return .None
     }
@@ -576,7 +576,7 @@ priv fn upd_farm_wait(runtime: str, install_root: str, old_exe: str) -> Result<b
     if old_root != root {
         return .Ok(false)
     }
-    let daemon_name = if std.os.windows() { "ba-daemon.exe" } else { "ba-daemon" }
+    let daemon_name = if std.os.windows() { "ba.exe" } else { "ba" }
     let current = std.path.join(std.path.join(std.path.join(root.clone(), "current"), "bin"), daemon_name)
     let target = match upd_canonical(current) {
         .Some(p) => p

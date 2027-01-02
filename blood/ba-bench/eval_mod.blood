@@ -505,17 +505,10 @@ priv fn em_resolve_daemon_bin(explicit: Option<str>, ba_bin: str) -> str needs {
     } catch {
         BenchError { .. } => ba_bin.clone()
     }
-    let daemon_name = "ba-daemon${exe_suffix()}"
-    if path_parent(canon) is .Some(dir) {
-        let sibling = path_join(dir, daemon_name)
-        if fs_is_file(sibling) {
-            return em_abs_bin_path(sibling)
-        }
+    if fs_is_file(canon) {
+        return em_abs_bin_path(canon)
     }
-    if em_find_on_path(daemon_name) is .Some(p) {
-        return em_abs_bin_path(p)
-    }
-    fail berr("could not find `ba-daemon` beside `ba` or on PATH (pass --daemon PATH)")
+    fail berr("could not find `ba` daemon binary at ${canon} (pass --daemon PATH)")
 }
 
 priv fn em_resolve_skill_path(explicit: Option<str>, ba_bin: str) -> Option<str> needs { std.sys.Fs } {

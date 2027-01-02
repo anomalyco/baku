@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Build the pure-Blood shared engine library `libba_ffi.{so,dylib}` (from
-# blood/ba-ffi) and the pure-Blood `ba` and `ba-daemon` binaries, staging a
-# self-contained layout under `dist/blood-host/`.
+# Build the unified pure-Blood `ba` binary (including `ba daemon serve`) and,
+# unless `--no-lib` is passed, the standalone shared engine library
+# `libba_ffi.{so,dylib}` (from blood/ba-ffi), staging a self-contained layout
+# under `dist/blood-host/`.
 #
 # Usage: tools/build-blood-host.sh [--strip] [--out DIR] [--blood PATH]
-#                                  [--cloud-mock] [--skip-lib] [--skip-blood]
-#                                  [--dev]
+#                                  [--cloud-mock] [--skip-lib] [--no-lib]
+#                                  [--skip-blood] [--dev]
 #
 # Environment overrides:
 #   BLOOD / BA_BLOOD_BIN  Path to the Blood compiler executable
@@ -22,6 +23,7 @@ out_dir="$repo_root/dist/blood-host"
 blood_bin="${BLOOD:-${BA_BLOOD_BIN:-}}"
 do_strip=0
 skip_lib=0
+no_lib=0
 skip_blood=0
 cloud_mock=0
 blood_mode="--release"
@@ -55,6 +57,11 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --skip-lib)
+      skip_lib=1
+      shift
+      ;;
+    --no-lib)
+      no_lib=1
       skip_lib=1
       shift
       ;;
@@ -364,7 +371,6 @@ out_dir="$(cd "$out_dir" && pwd)"
 dst_lib="$out_dir/lib/$dst_lib_name"
 work_lib="$dst_lib"
 work_ba="$out_dir/bin/ba"
-work_daemon="$out_dir/bin/ba-daemon"
 
 # Stage bindings/blood next to bin/ and lib/ so <exe>/../bindings/blood resolves.
 ln -sfn "$repo_root/bindings/blood" "$out_dir/bindings/blood"
@@ -421,15 +427,13 @@ if [[ "$need_blood" -eq 1 ]]; then
       fi
       codesign --force --sign - "$work_lib"
     fi
-  else
+  elif [[ "$no_lib" -eq 0 ]]; then
     [[ -f "$dst_lib" ]] || die "missing staged library: $dst_lib (--skip-lib)"
   fi
 
   if [[ "$skip_blood" -eq 0 ]]; then
     work_ba="$stage_dir/bin/ba"
-    work_daemon="$stage_dir/bin/ba-daemon"
     ba_entry="ba_cli.main"
-    daemon_entry="ba_daemon.main"
     if [[ "$cloud_mock" -eq 1 ]]; then
       [[ -f "$cloud_mock_file" ]] || die "missing $cloud_mock_file"
       cloud_mock_backup="$(mktemp "${TMPDIR:-/tmp}/baku-cloud-mock.XXXXXX")"
@@ -455,48 +459,39 @@ CMEOF
       "$blood_bin" "${blood_args[@]}" build "$ba_entry" "$blood_mode" -o "$work_ba"
     )
 
-    echo "[build-blood-host] building $daemon_entry -> $out_dir/bin/ba-daemon"
-    (
-      cd "$repo_root"
-      "$blood_bin" "${blood_args[@]}" build "$daemon_entry" "$blood_mode" -o "$work_daemon"
-    )
-
     if [[ "$os" == "macos" ]]; then
-      for bin in "$work_ba" "$work_daemon"; do
-        if command -v install_name_tool >/dev/null 2>&1; then
-          install_name_tool -add_rpath "@executable_path/../lib" "$bin" 2>/dev/null || true
-        fi
-        codesign --force --sign - "$bin"
-      done
+      if command -v install_name_tool >/dev/null 2>&1; then
+        install_name_tool -add_rpath "@executable_path/../lib" "$work_ba" 2>/dev/null || true
+      fi
+      codesign --force --sign - "$work_ba"
     fi
   fi
 fi
 
 # Fail closed: a stock build must never carry the cloud-mock loopback marker,
-# and a cloud-mock build must actually carry it in ba and ba-daemon.
+# and a cloud-mock build must actually carry it in ba.
 if [[ "$cloud_mock" -eq 1 ]]; then
   mock_targets=()
   if [[ "$skip_blood" -eq 0 ]]; then
-    mock_targets+=("$work_ba" "$work_daemon")
-  else
-    for candidate in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
-      [[ -f "$candidate" ]] && mock_targets+=("$candidate")
-    done
+    mock_targets+=("$work_ba")
+  elif [[ -f "$out_dir/bin/ba" ]]; then
+    mock_targets+=("$out_dir/bin/ba")
   fi
   for f in "${mock_targets[@]+"${mock_targets[@]}"}"; do
     [[ -f "$f" ]] || die "missing cloud-mock artifact: $f"
     LC_ALL=C grep -aq "$mock_marker" "$f" || die "cloud-mock artifact is missing $mock_marker: $f"
   done
 else
-  stock_targets=("$work_lib")
-  if [[ "$skip_blood" -eq 0 ]]; then
-    stock_targets+=("$work_ba" "$work_daemon")
-  else
-    for candidate in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
-      [[ -f "$candidate" ]] && stock_targets+=("$candidate")
-    done
+  stock_targets=()
+  if [[ "$no_lib" -eq 0 ]]; then
+    stock_targets+=("$work_lib")
   fi
-  for f in "${stock_targets[@]}"; do
+  if [[ "$skip_blood" -eq 0 ]]; then
+    stock_targets+=("$work_ba")
+  elif [[ -f "$out_dir/bin/ba" ]]; then
+    stock_targets+=("$out_dir/bin/ba")
+  fi
+  for f in "${stock_targets[@]+"${stock_targets[@]}"}"; do
     [[ -f "$f" ]] || die "missing staged artifact for self-check: $f"
     if LC_ALL=C grep -aq "$mock_marker" "$f"; then
       die "stock build artifact contains $mock_marker: $f"
@@ -507,58 +502,66 @@ fi
 if [[ "$do_strip" -eq 1 ]]; then
   echo "[build-blood-host] stripping staged artifacts"
   if [[ "$os" == "linux" ]]; then
-    strip --strip-unneeded "$work_lib"
+    if [[ "$no_lib" -eq 0 ]]; then
+      strip --strip-unneeded "$work_lib"
+    fi
     # Only strip freshly built Blood binaries so --skip-blood --strip never runs
     # GNU strip on a binary already rewritten by patchelf.
-    if [[ "$skip_blood" -eq 0 ]]; then
-      for bin in "$work_ba" "$work_daemon"; do
-        if [[ -f "$bin" ]]; then
-          strip "$bin"
-        fi
-      done
+    if [[ "$skip_blood" -eq 0 && -f "$work_ba" ]]; then
+      strip "$work_ba"
     fi
   else
-    strip -x "$work_lib"
-    codesign --force --sign - "$work_lib"
-    for bin in "$work_ba" "$work_daemon"; do
-      if [[ -f "$bin" ]]; then
-        strip -x "$bin"
-        codesign --force --sign - "$bin"
-      fi
-    done
+    if [[ "$no_lib" -eq 0 ]]; then
+      strip -x "$work_lib"
+      codesign --force --sign - "$work_lib"
+    fi
+    if [[ -f "$work_ba" ]]; then
+      strip -x "$work_ba"
+      codesign --force --sign - "$work_ba"
+    fi
   fi
 fi
 
 if [[ "$os" == "linux" && "$skip_blood" -eq 0 ]]; then
   # shellcheck disable=SC2016
   want_rpath='$ORIGIN/../lib:$ORIGIN/lib:$ORIGIN'
-  for bin in "$work_ba" "$work_daemon"; do
-    have_rpath=""
-    if command -v readelf >/dev/null 2>&1; then
-      have_rpath="$(readelf -d "$bin" 2>/dev/null | sed -n 's/.*(RUNPATH).*\[\(.*\)\]/\1/p' | head -n 1)"
-    fi
-    if [[ "$have_rpath" != "$want_rpath" ]] && command -v patchelf >/dev/null 2>&1; then
-      # Run patchelf strictly after strip: patchelf 0.12 (Rocky Linux 8) relocates
-      # .dynsym/.dynstr when inserting a new DT_RUNPATH, and running GNU strip
-      # afterward warns ("allocated section `.dynsym' not in segment") and corrupts
-      # the ELF (SIGSEGV at startup).
-      patchelf --set-rpath "$want_rpath" "$bin"
-    fi
-  done
+  have_rpath=""
+  if command -v readelf >/dev/null 2>&1; then
+    have_rpath="$(readelf -d "$work_ba" 2>/dev/null | sed -n 's/.*(RUNPATH).*\[\(.*\)\]/\1/p' | head -n 1)"
+  fi
+  if [[ "$have_rpath" != "$want_rpath" ]] && command -v patchelf >/dev/null 2>&1; then
+    # Run patchelf strictly after strip: patchelf 0.12 (Rocky Linux 8) relocates
+    # .dynsym/.dynstr when inserting a new DT_RUNPATH, and running GNU strip
+    # afterward warns ("allocated section `.dynsym' not in segment") and corrupts
+    # the ELF (SIGSEGV at startup).
+    patchelf --set-rpath "$want_rpath" "$work_ba"
+  fi
 fi
 
 # Only verified, stripped artifacts are installed at the final output paths.
 if [[ "$need_blood" -eq 1 ]]; then
-  if [[ "$skip_lib" -eq 0 ]]; then
+  if [[ "$no_lib" -eq 1 ]]; then
+    rm -f "$dst_lib"
+    if [[ -L "$out_dir/bin/lib" ]]; then
+      rm -f "$out_dir/bin/lib"
+    fi
+  elif [[ "$skip_lib" -eq 0 ]]; then
     mv -f "$work_lib" "$dst_lib"
   fi
   if [[ "$skip_blood" -eq 0 ]]; then
     mv -f "$work_ba" "$out_dir/bin/ba"
-    mv -f "$work_daemon" "$out_dir/bin/ba-daemon"
+    rm -f "$out_dir/bin/ba-daemon"
   fi
 fi
 
-if [[ "$os" == "linux" && "$skip_blood" -eq 0 ]]; then
+if [[ "$need_blood" -eq 0 && "$no_lib" -eq 1 ]]; then
+  rm -f "$dst_lib"
+  if [[ -L "$out_dir/bin/lib" ]]; then
+    rm -f "$out_dir/bin/lib"
+  fi
+fi
+
+if [[ "$os" == "linux" && "$skip_blood" -eq 0 && "$no_lib" -eq 0 ]]; then
   if [[ -d "$out_dir/bin/lib" && ! -L "$out_dir/bin/lib" ]]; then
     rm -rf "$out_dir/bin/lib"
   fi
@@ -570,8 +573,6 @@ echo "[build-blood-host] staged in $out_dir"
 if [[ -f "$dst_lib" ]]; then
   ls -lh "$dst_lib"
 fi
-for bin in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
-  if [[ -f "$bin" ]]; then
-    ls -lh "$bin"
-  fi
-done
+if [[ -f "$out_dir/bin/ba" ]]; then
+  ls -lh "$out_dir/bin/ba"
+fi

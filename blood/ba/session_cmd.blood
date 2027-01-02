@@ -488,10 +488,8 @@ pub fn sess_park_stale(g: Globals, session: CliSession) -> bool
     if std.sys.Env.var("BAKU_DAEMON_BIN") is .Some(_) {
         return false
     }
-    let exe_opt = exe_dir()
-    let .Some(exe_dir) = exe_opt else { return false }
-    let sib = std.path.join(exe_dir, "ba-daemon${std.os.EXE_SUFFIX}")
-    if !ba_supervisor.sos_lstat(sib).is_file {
+    let .Some(self_exe) = find_sibling_daemon() else { return false }
+    if !ba_supervisor.sos_lstat(self_exe).is_file {
         return false
     }
     let .Some(pid) = session.pid else { return false }
@@ -2428,21 +2426,7 @@ priv fn sess_explain_other_build(g: Globals, error: CliError, daemon: Option<str
         .None => "unknown".clone()
     }
     out.message = "session '${session}' runs on Baku build ${daemon_text}, but this ba is build ${cli_build} and compiles scripts for its own build only"
-    let missing_opt: Option<str> = .None
-    if exe_dir() is .Some(dir) {
-        let beside = std.path.join(dir, "ba-daemon${std.os.EXE_SUFFIX}")
-        if !sess_is_file_path(beside.clone()) {
-            missing_opt = .Some(beside)
-        }
-    }
-    match missing_opt {
-        .Some(missing) => {
-            out.fix_hint = "There is no ${missing}, so ba started an installed ba-daemon. Copy the ba-daemon of the same build there, then run: ba daemon restart --session ${session}".clone()
-        }
-        .None => {
-            out.fix_hint = "Restart the session on this build (save first): ba daemon restart --session ${session}".clone()
-        }
-    }
+    out.fix_hint = "Restart the session on this build (save first): ba daemon restart --session ${session}".clone()
     out
 }
 
@@ -2450,6 +2434,13 @@ priv fn sess_explain_other_build(g: Globals, error: CliError, daemon: Option<str
 
 pub fn exec_daemon(g: Globals, args: Vec<str>) -> i32
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs, ba_supervisor.SupOs } {
+    if args.len() > 0u64 && args[0u64] == "serve" {
+        let e = cli_err_parse(
+            "ba daemon serve takes its options after 'serve', with no leading global flags",
+            "Usage: ba daemon serve [OPTIONS] (run 'ba daemon serve --help')",
+        )
+        return sess_print_err(e, g.pretty)
+    }
     let operation: Option<str> = .None
     let name: Option<str> = .None
     let all = false
@@ -2474,7 +2465,7 @@ pub fn exec_daemon(g: Globals, args: Vec<str>) -> i32
         if std.text.starts_with(arg.clone(), "-") {
             let e = cli_err_parse(
                 "unknown flag '${arg}' for daemon",
-                "Usage: ba daemon <start|stop|status|restart|list> [NAME] [--session NAME] [--all] [--kill]",
+                "Usage: ba daemon <start|stop|status|restart|list|serve> [NAME] [--session NAME] [--all] [--kill]",
             )
             return sess_print_err(e, g.pretty)
         }
@@ -2490,7 +2481,7 @@ pub fn exec_daemon(g: Globals, args: Vec<str>) -> i32
     }
     let .Some(op) = operation else {
         let e = cli_err_parse(
-            "ba daemon needs one of start, stop, status, restart, list",
+            "ba daemon needs one of start, stop, status, restart, list, serve",
             "Example: ba daemon start --session hero",
         )
         return sess_print_err(e, g.pretty)

@@ -498,6 +498,8 @@ priv fn admin_spawn_broker(env: AdminEnv, role: Role, admin_path: str, private: 
     let tag = try { rand_hex(8u64)? } catch { CodecError { .. } => { fail admin_err(.Other, "cannot generate broker diagnostic name", "broker launch", "retry the command") } }
     let diag = "${private}/.broker-start-${tag}"
     let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "daemon")
+    std.sys.arg(mut cmd, "serve")
     std.sys.arg(mut cmd, mode)
     std.sys.arg(mut cmd, "--resume")
     std.sys.arg(mut cmd, "--activate")

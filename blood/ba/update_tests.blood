@@ -69,16 +69,12 @@ priv fn b09_write_pkg(base: str, name: str, worker_mode: u32, worker_body: str, 
     let w1: Result<(), std.sys.IoError> = try std.sys.Fs.write(std.path.join(skill_dir.clone(), "SKILL.md"), std.bytes.of_str("skill"))
     match w1 { .Ok(_) => {}, .Err(e) => { return .Err("${e}") } }
     let ba_path = std.path.join(bin.clone(), "ba")
-    let daemon_path = std.path.join(bin.clone(), "ba-daemon")
     let worker_path = std.path.join(cycles.clone(), "ba-cycles-worker")
     let w2: Result<(), std.sys.IoError> = try std.sys.Fs.write(ba_path.clone(), std.bytes.of_str(ba_body.clone()))
     match w2 { .Ok(_) => {}, .Err(e) => { return .Err("${e}") } }
-    let w3: Result<(), std.sys.IoError> = try std.sys.Fs.write(daemon_path.clone(), std.bytes.of_str("#!/bin/sh\n"))
-    match w3 { .Ok(_) => {}, .Err(e) => { return .Err("${e}") } }
     let w4: Result<(), std.sys.IoError> = try std.sys.Fs.write(worker_path.clone(), std.bytes.of_str(worker_body.clone()))
     match w4 { .Ok(_) => {}, .Err(e) => { return .Err("${e}") } }
     match ba_supervisor.sos_chmod(ba_path, 0o755u32) { .Ok(_) => {}, .Err(e) => { return .Err(e) } }
-    match ba_supervisor.sos_chmod(daemon_path, 0o755u32) { .Ok(_) => {}, .Err(e) => { return .Err(e) } }
     match ba_supervisor.sos_chmod(worker_path, worker_mode) { .Ok(_) => {}, .Err(e) => { return .Err(e) } }
     .Ok(root)
 }
@@ -446,7 +442,6 @@ test "b09 current switch and same-version repair generations" {
             std.sys.Fs.make_dir_all(std.path.join(std.path.join(newp.clone(), "bin"), "x"))?
             std.sys.Fs.make_dir_all(std.path.join(std.path.join(newp.clone(), "skills"), "baku"))?
             std.sys.Fs.write(std.path.join(std.path.join(newp.clone(), "bin"), updi_binary("ba")), std.bytes.of_str("ba-${gen}"))?
-            std.sys.Fs.write(std.path.join(std.path.join(newp.clone(), "bin"), updi_binary("ba-daemon")), std.bytes.of_str("daemon-${gen}"))?
             std.sys.Fs.write(std.path.join(std.path.join(newp.clone(), "skills/baku"), "SKILL.md"), std.bytes.of_str("v${gen}"))?
             b09_ok(updi_activate(root.clone(), "0.7.2", gen > 0u64, newp.clone(), stage.clone()))?
             let cur = b09_ok(updi_current(root.clone()))?

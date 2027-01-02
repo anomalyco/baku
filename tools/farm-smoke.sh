@@ -5,12 +5,12 @@
 set -euo pipefail
 umask 077
 bin=$(realpath "${1:-target/release}")
-[[ -x "$bin/ba" && -x "$bin/ba-daemon" ]]
+[[ -x "$bin/ba" ]]
 mkdir -p target
 t=$(mktemp -d "$PWD/target/fm.XXXXXX")
 unset BAKU_CONFIG BAKU_TOKEN BAKU_SESSION BAKU_SOCKET BAKU_REQUIRE_CHECKPOINT
 export BAKU_GPU=0 BAKU_CYCLES_DEVICE=CPU CUDA_VISIBLE_DEVICES='' HIP_VISIBLE_DEVICES='' ROCR_VISIBLE_DEVICES=''
-export BAKU_DAEMON_BIN="$bin/ba-daemon" BAKU_TASKS=false
+export BAKU_DAEMON_BIN="$bin/ba" BAKU_TASKS=false
 for node in h a b; do
     mkdir -p "$t/$node/c/baku" "$t/$node/r" "$t/$node/tmp" "$t/$node/s"
     printf '%s\n' '{"loopback":true}' >"$t/$node/c/baku/farm-policy.json"
@@ -53,7 +53,7 @@ home session.reset --width 256 --height 144 >/dev/null
 # The standard Baku scene editor is not installed in the render child.
 home script.run --json '{"code":"const sc=C.scene; sc.render.engine=\"CYCLES\"; sc.cycles.device=\"CPU\"; sc.cycles.use_denoising=false; sc.render.dither_intensity=0; const cam=D.objects.new(\"Cam\", D.cameras.new(\"Cam\")); sc.collection.objects.link(cam); cam.location=[4,-4,3]; cam.rotation_euler=Vector([0,0,0]).sub(cam.location).to_track_quat(\"-Z\",\"Y\").to_euler(); sc.camera=cam; await bpy.ops.mesh.primitive_cube_add({size:1.4}); const l=D.objects.new(\"Key\", D.lights.new(\"Key\", \"POINT\")); sc.collection.objects.link(l); l.data.energy=800; l.location=[3,-2,4]; return true;"}' >/dev/null
 for w in a b; do
-    id=$(at "$w" "$bin/ba-daemon" --farm-admin id)
+    id=$(at "$w" "$bin/ba" daemon serve --farm-admin id)
     [[ ${#id} == 64 ]]
     home worker host "$id" | at "$w" "$bin/ba" worker join -
 done
@@ -98,7 +98,7 @@ if [[ ${2:-} == --stress ]]; then
     done
     compgen -G "$t/a/s/farm/render-*/scene.blend" >/dev/null
     pid=$(fuser "$t/a/r/farm/broker.lock" 2>/dev/null | xargs)
-    [[ $pid =~ ^[0-9]+$ && $(readlink "/proc/$pid/exe") == "$bin/ba-daemon" ]]
+    [[ $pid =~ ^[0-9]+$ && $(readlink "/proc/$pid/exe") == "$bin/ba" ]]
     grep -aq -- '--farm-worker' "/proc/$pid/cmdline"
     kill -KILL "$pid"
     home job.wait --job_id "$job" --timeout_ms 120000 >"$t/retry.json"

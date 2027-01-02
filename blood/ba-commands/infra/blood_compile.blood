@@ -886,7 +886,7 @@ priv fn load_sdk_aux(sdk_dir: str) -> Result<(str, str, str), str> needs { std.s
         c_h.push(ba_commands.path.join3(sdk_dir, "include", "baku.h"))
         c_h.push(ba_commands.path.join(sdk_dir, "baku.h"))
         let two_up = ba_commands.path.join3(sdk_dir, "..", "..")
-        let repo_pkg = ba_commands.path.join3(two_up, "crates", "ba-ffi")
+        let repo_pkg = ba_commands.path.join3(two_up, "blood", "ba-ffi")
         c_h.push(ba_commands.path.normalize(ba_commands.path.join3(repo_pkg, "include", "baku.h")))
         let one_up = ba_commands.path.join(sdk_dir, "..")
         let sibling_pkg = ba_commands.path.join3(one_up, "ba-ffi", "include")

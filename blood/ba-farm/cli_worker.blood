@@ -653,8 +653,9 @@ priv fn cworker_locate(g: CworkerGlobals, env: CworkerEnv) -> CworkerAdmin
     } catch {
         std.NotFound { .. } => fail cworker_internal_err("this ba binary ${exe} has no folder")
     }
-    let daemon_name = if exe.ends_with(".exe") || std.os.windows() { "ba-daemon.exe" } else { "ba-daemon" }
-    let program = std.path.join_in(std.path.host_flavor(), dir, daemon_name)
+    let _ = dir
+    let daemon_name = if exe.ends_with(".exe") || std.os.windows() { "ba.exe" } else { "ba" }
+    let program = exe.clone()
     let exists = try {
         let st = fos_lstat(program)?
         st.is_reg()
@@ -804,8 +805,10 @@ priv fn cworker_capture_args(
     env: CworkerEnv,
     args: Vec<str>,
 ) -> CworkerCapture needs { FarmOs } fails { FarmError } {
-    let argv = Vec.with_capacity<str>(2u64 + args.len())
+    let argv = Vec.with_capacity<str>(4u64 + args.len())
     argv.push(admin.program.clone())
+    argv.push("daemon")
+    argv.push("serve")
     argv.push("--farm-admin")
     for a in args {
         argv.push(a.clone())
@@ -891,8 +894,10 @@ priv fn cworker_handoff(
     args: Vec<str>,
     ticket: Option<str>,
 ) -> i32 needs { FarmOs } fails { FarmError } {
-    let argv = Vec.with_capacity<str>(2u64 + args.len())
+    let argv = Vec.with_capacity<str>(4u64 + args.len())
     argv.push(admin.program.clone())
+    argv.push("daemon")
+    argv.push("serve")
     argv.push("--farm-admin")
     for a in args {
         argv.push(a.clone())
@@ -1109,7 +1114,12 @@ priv fn cworker_ephemeral(globals: CworkerGlobals, env: CworkerEnv) -> i32
         fail cworker_valid_err("invalid cloud ticket", "")
     }
     let admin = cworker_locate(globals, env)?
-    let argv = cworker_three_args(admin.program.clone(), "--farm-worker", "--ephemeral")
+    let argv = Vec.with_capacity<str>(5u64)
+    argv.push(admin.program.clone())
+    argv.push("daemon")
+    argv.push("serve")
+    argv.push("--farm-worker")
+    argv.push("--ephemeral")
     let child_env = cworker_disposable_env(admin, env)
     let opts = FosSpawnOpts {
         exact_env: true,

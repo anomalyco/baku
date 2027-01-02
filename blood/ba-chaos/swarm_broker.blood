@@ -779,6 +779,8 @@ pub fn scen_lan_peer_cloud_broker(mut h: Harness) -> std.json.Value needs { Chao
 
     let id_spec = peer.command(peer.daemon_bin.clone(), Vec.new<(str, str)>())
     strip_cloud_api_keys(mut id_spec)
+    id_spec.args.push("daemon")
+    id_spec.args.push("serve")
     id_spec.args.push("--farm-admin")
     id_spec.args.push("id")
     let id_out = swm_run_cmd(id_spec, .None, peer.deadline)?

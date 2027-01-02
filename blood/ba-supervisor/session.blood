@@ -252,7 +252,7 @@ priv fn sess_is_executable(path: str) -> bool needs { SupOs } {
 }
 
 priv fn sess_daemon_program() -> str needs { SupOs } {
-    if sos_is_windows() { "ba-daemon.exe" } else { "ba-daemon" }
+    if sos_is_windows() { "ba.exe" } else { "ba" }
 }
 
 priv fn sess_random_token() -> Result<str, SupError> needs { SupOs } {
@@ -1117,10 +1117,20 @@ priv fn sess_resolve_daemon_program(m: SessionManager) -> Result<str, SupError> 
             }
         }
     }
-    // beside current exe
+    // self-exec current ba binary (or sibling ba when embedded in a helper/test binary)
     let exe_res: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
     if exe_res is .Ok(exe0) {
         let exe: str = try { std.sys.Fs.resolve(exe0.clone())? } catch { std.sys.IoError { .. } => exe0.clone() }
+        let self_name = match std.path.file_name_view_in(std.path.host_flavor(), exe.clone()) {
+            .Some(v) => v.to_owned()
+            .None => "".clone()
+        }
+        if self_name == prog {
+            searched.push(exe.clone())
+            if sess_is_executable(exe.clone()) {
+                return .Ok(exe)
+            }
+        }
         let dirs = Vec.new<str>()
         if sess_parent(exe.clone()) is .Some(dir) {
             dirs.push(dir.clone())
@@ -1243,6 +1253,13 @@ priv fn sess_spawn_daemon(m: SessionManager, session_id: str, token: str, socket
     }
     let log_start = sos_stat(log_file.clone()).size
     let argv = Vec.new<str>()
+    let has_serve = m.daemon.args.len() >= 2u64
+        && m.daemon.args[0u64] == "daemon"
+        && m.daemon.args[1u64] == "serve"
+    if !has_serve {
+        argv.push("daemon")
+        argv.push("serve")
+    }
     for a in m.daemon.args {
         argv.push(a.clone())
     }

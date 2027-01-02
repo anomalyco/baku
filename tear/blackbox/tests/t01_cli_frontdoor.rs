@@ -3613,21 +3613,15 @@ fn p_bb_01_12_daemon_beside_symlink() {
             let _ = std::os::unix::fs::symlink(&src_bindings, &dst_bindings);
         }
     }
-    let fake_daemon = install_bin.join("ba-daemon");
-    fs::write(
-        &fake_daemon,
-        "#!/bin/sh\necho started > \"$(dirname \"$0\")/started\"\nexit 3\n",
-    )
-    .expect("write fake daemon");
-    fs::set_permissions(&fake_daemon, fs::Permissions::from_mode(0o755)).expect("chmod daemon");
     let link_ba = links.join("ba");
     std::os::unix::fs::symlink(&dst_ba, &link_ba).expect("symlink ba");
+    let rt = root.join("runtime");
 
     let mut cmd = sb.command(&link_ba);
     cmd.args(["--session", "symlinked", "daemon", "start"]);
     cmd.env_remove("BAKU_DAEMON_BIN");
     cmd.env("PATH", "/usr/bin:/bin");
-    cmd.env("BAKU_RUNTIME_DIR", root.join("runtime"));
+    cmd.env("BAKU_RUNTIME_DIR", &rt);
     if src_prefix.is_some() {
         let dst_lib = install_prefix.join("lib");
         if dst_lib.join("libba_ffi.so").is_file() || dst_lib.join("libba_ffi.dylib").is_file() {
@@ -3640,16 +3634,40 @@ fn p_bb_01_12_daemon_beside_symlink() {
         }
     }
     let out = run_command(cmd, None, Duration::from_secs(20)).expect("run symlinked ba");
-    out.assert_no_panic("P-BB-01-12");
-    assert!(
-        install_bin.join("started").is_file(),
-        "P-BB-01-12: ba-daemon beside the canonical binary must be started\n{}",
-        out.summary()
-    );
-    assert!(
-        !links.join("started").exists(),
-        "P-BB-01-12: daemon must not be looked up beside the symlink"
-    );
+    out.assert_ok("P-BB-01-12");
+    let started = out.json().expect("P-BB-01-12 start json");
+    let pid = started["pid"]
+        .as_u64()
+        .or_else(|| started["result"]["pid"].as_u64())
+        .unwrap_or(0);
+    assert!(pid > 0, "P-BB-01-12: daemon start must report a pid: {started}");
+    #[cfg(target_os = "linux")]
+    {
+        let exe = fs::read_link(format!("/proc/{pid}/exe")).expect("read daemon /proc/pid/exe");
+        let canon_ba = fs::canonicalize(&dst_ba).expect("canonical dst_ba");
+        assert_eq!(
+            exe, canon_ba,
+            "P-BB-01-12: symlinked ba must self-exec canonical ba, not a symlink or PATH binary"
+        );
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).expect("read daemon cmdline");
+        let argv: Vec<String> = cmdline
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        assert_eq!(
+            (argv.get(1).map(String::as_str), argv.get(2).map(String::as_str)),
+            (Some("daemon"), Some("serve")),
+            "P-BB-01-12: daemon must be launched as `ba daemon serve ...`, got {argv:?}"
+        );
+    }
+    let mut stop = sb.command(&link_ba);
+    stop.args(["--session", "symlinked", "daemon", "stop"]);
+    stop.env_remove("BAKU_DAEMON_BIN");
+    stop.env("PATH", "/usr/bin:/bin");
+    stop.env("BAKU_RUNTIME_DIR", &rt);
+    let stop_out = run_command(stop, None, Duration::from_secs(20)).expect("stop symlinked ba");
+    stop_out.assert_ok("P-BB-01-12 stop");
 }
 
 // ---------------------------------------------------------------------------

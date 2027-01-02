@@ -299,10 +299,10 @@ test "parse_args and opts_to_bsl distinguish explicit empty --token from BAKU_TO
 
 test "usage_text includes version and options" {
     let text = usage_text("0.7.5")
-    assert text.starts_with("ba-daemon 0.7.5\n\nUsage: ba-daemon [OPTIONS]\n")
+    assert text.starts_with("ba-daemon 0.7.5\n\nUsage: ba daemon serve [OPTIONS]\n")
     assert text.contains("--no-default-extensions")
     assert text.contains("--in-process-gpu")
-    assert text.contains("Farm broker: ba-daemon (--farm-home | --farm-worker) --resume [OPTIONS]")
+    assert text.contains("Farm broker: ba daemon serve (--farm-home | --farm-worker) --resume [OPTIONS]")
 }
 
 test "diag_encode_payload matches RT_WRITE_DIAG packed LE layout" {

@@ -17,6 +17,21 @@ pub extern service DaemonRoot {
     fn run_stock() -> i32 = "ba_daemon_root_stock";
 }
 
+/// Process arguments for daemon mode, stripping a leading `daemon serve`
+/// subcommand pair when invoked through the unified `ba daemon serve ...` binary.
+pub fn daemon_process_args(raw: Vec<str>) -> Vec<str> {
+    if raw.len() >= 2u64 && raw[0u64] == "daemon" && raw[1u64] == "serve" {
+        let out = Vec.with_capacity<str>(raw.len() - 2u64)
+        let i: u64 = 2u64
+        while i < raw.len() {
+            out.push(raw[i].clone())
+            i = i + 1u64
+        }
+        return out
+    }
+    raw.clone()
+}
+
 @c_fn("ba_daemon_thread_entry")
 pub fn ba_daemon_thread_entry(kind: u32, arg: u64) {
     if kind == THREAD_NOOP {
@@ -122,7 +137,7 @@ priv fn main_run() -> i32 needs {
     std.sys.Unix,
     std.sys.Tty,
 } {
-    let args = std.os.args()
+    let args = daemon_process_args(std.os.args())
     if args.len() > 0u64 {
         let first = args[0]
         if first == "--help" || first == "-h" {
@@ -258,9 +273,9 @@ pub fn run_daemon_body() -> u8 needs {
 @target(os: "macos")
 @c_fn("ba_daemon_root_stock")
 pub fn daemon_root_stock_macos() -> i32 {
-    let args = provide { std.sys.SystemEnv } {
+    let args = daemon_process_args(provide { std.sys.SystemEnv } {
         std.os.args()
-    }
+    })
     let may_gpu = daemon_args_may_need_gpu(args)
     let has_gpu = may_gpu && provide { std.sys.SystemEnv, graphics.gpu_runtime.MetalSys } {
         !ba_host.gpu_disabled_by_env() && graphics.gpu_runtime.is_metal_device_available()
@@ -315,9 +330,9 @@ pub fn daemon_root_stock_macos() -> i32 {
 @target(os: "linux")
 @c_fn("ba_daemon_root_stock")
 pub fn daemon_root_stock_linux() -> i32 {
-    let args = provide { std.sys.SystemEnv } {
+    let args = daemon_process_args(provide { std.sys.SystemEnv } {
         std.os.args()
-    }
+    })
     let may_gpu = daemon_args_may_need_gpu(args)
     let has_gpu = may_gpu && provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
         provide { graphics.gpu_runtime.VkSys } {
@@ -380,9 +395,9 @@ pub fn daemon_root_stock_linux() -> i32 {
 @target(os: "windows")
 @c_fn("ba_daemon_root_stock")
 pub fn daemon_root_stock_windows() -> i32 {
-    let args = provide { std.sys.SystemEnv } {
+    let args = daemon_process_args(provide { std.sys.SystemEnv } {
         std.os.args()
-    }
+    })
     let may_gpu = daemon_args_may_need_gpu(args)
     let has_gpu = may_gpu && provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
         provide { graphics.gpu_runtime.VkSys } {
@@ -442,15 +457,9 @@ pub fn daemon_root_stock_windows() -> i32 {
     }
 }
 
-pub fn main() -> u8 {
+/// Library entry point invoked by the unified `ba` binary for `ba daemon serve ...`
+/// (and internal `--farm-*` / `--render-*` / `--remote-run-child` self-execs).
+pub fn run_main() -> u8 needs { DaemonRoot } {
     retain_daemon_callbacks()
-    if false {
-        ba_daemon_thread_entry(THREAD_NOOP, 0u64)
-        ba_daemon_progress_cb(0u64)
-        let _ = ba_daemon_job_cb(0u64, THREAD_NOOP)
-        let _ = ba_daemon_render_cb(0u64, THREAD_NOOP)
-    }
-    provide { DaemonRoot } {
-        main_to_exit_code(DaemonRoot.run_stock())
-    }
+    main_to_exit_code(DaemonRoot.run_stock())
 }

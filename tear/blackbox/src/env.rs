@@ -17,11 +17,11 @@ const DEFAULT_BLOOD_VERSION: &str = "0.0.30";
 /// Resolved external executables and runtime companion directories.
 #[derive(Clone, Debug)]
 pub struct Bins {
-    /// Directory containing `ba` and `ba-daemon` under test.
+    /// Directory containing the unified `ba` executable under test.
     pub bin_dir: PathBuf,
     /// `ba` executable under test.
     pub ba: PathBuf,
-    /// `ba-daemon` executable under test.
+    /// Executable invoked for daemon mode (`<daemon> daemon serve ...`; defaults to `ba`).
     pub daemon: PathBuf,
     /// Optional separate directory with a `ba` compiled to honor
     /// `BAKU_FARM_MOCK_HTTP` (defaults to `bin_dir` if it already supports it).
@@ -103,22 +103,16 @@ fn edit_lib_filename() -> &'static str {
 
 fn discover_bins() -> Result<Bins> {
     let raw_bin_dir = non_empty_env("BA_TEAR_BIN_DIR").context(
-        "BA_TEAR_BIN_DIR is not set; point it at a directory containing `ba` and `ba-daemon` \
+        "BA_TEAR_BIN_DIR is not set; point it at a directory containing `ba` \
          (or run via tear/run-blackbox.sh --bin-dir <DIR>)",
     )?;
     let bin_dir = fs::canonicalize(&raw_bin_dir)
         .with_context(|| format!("BA_TEAR_BIN_DIR does not exist: {}", raw_bin_dir.display()))?;
     let ba = bin_dir.join(exe_name("ba"));
-    let daemon = bin_dir.join(exe_name("ba-daemon"));
     if !is_executable_file(&ba) {
         bail!("missing executable `ba` in BA_TEAR_BIN_DIR={}", bin_dir.display());
     }
-    if !is_executable_file(&daemon) {
-        bail!(
-            "missing executable `ba-daemon` in BA_TEAR_BIN_DIR={}",
-            bin_dir.display()
-        );
-    }
+    let daemon = ba.clone();
 
     let prefix = bin_dir.parent();
     let host_home = non_empty_env("HOME");
@@ -255,9 +249,8 @@ impl Bins {
         let mut copy = self.clone();
         copy.bin_dir = dir.to_path_buf();
         copy.ba = dir.join(exe_name("ba"));
-        let d = dir.join(exe_name("ba-daemon"));
-        if is_executable_file(&d) {
-            copy.daemon = d;
+        if is_executable_file(&copy.ba) {
+            copy.daemon = copy.ba.clone();
         }
         copy
     }

@@ -71,6 +71,8 @@ priv fn swn_restart_home_with_nat(mut env: IsolatedHome, home_port: u16, upstrea
         envs.push(("BA_CHAOS_HOME_UDP_PORT", "${home_port.to_u64()}"))
         envs.push(("BA_CHAOS_ADVERTISE_UDP_PORT", "${proxy_port.to_u64()}"))
         let spec = env.command(env.daemon_bin.clone(), envs)
+        spec.args.push("daemon")
+        spec.args.push("serve")
         spec.args.push("--farm-home")
         spec.args.push("--resume")
         spec.stdout_mode = IO_NULL

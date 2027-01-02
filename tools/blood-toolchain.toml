@@ -1,4 +1,4 @@
-# Pinned Blood compiler for pure-Blood Baku (ba, ba-daemon, libba_ffi, and workspace packages).
+# Pinned Blood compiler for pure-Blood Baku (unified ba, libba_ffi, and workspace packages).
 # Keep `version` in sync with EXPECTED_BLOOD_VERSION in
 # blood/ba/blood_compile.blood and blood/ba-commands/infra/blood_compile.blood.
 version = "0.0.30"

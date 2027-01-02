@@ -1,15 +1,16 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-Build the pure-Blood shared engine library ba_ffi.dll (from blood/ba-ffi),
-its ba_ffi.dll.lib import library, and the pure-Blood ba.exe and ba-daemon.exe
-binaries on Windows x64, staging a self-contained layout under dist/blood-host/.
+Build the unified pure-Blood ba.exe binary (including `ba daemon serve`) and,
+unless -NoLib is passed, the standalone shared engine library ba_ffi.dll (from
+blood/ba-ffi) with its ba_ffi.dll.lib import library on Windows x64, staging a
+self-contained layout under dist/blood-host/.
 
 .DESCRIPTION
-Blood builds ba_ffi.dll; this script keeps it at bin\ba_ffi.dll and generates
-lib\ba_ffi.dll.lib with LIBRARY ba_ffi.dll via dumpbin.exe and lib.exe so
-ba.exe, ba-daemon.exe, and direct-linked ba run plugins all import
-ba_ffi.dll directly.
+ba.exe links blood/ba-daemon and blood/ba-ffi statically. By default this script
+also builds bin\ba_ffi.dll and generates lib\ba_ffi.dll.lib (LIBRARY ba_ffi.dll)
+via dumpbin.exe and lib.exe for local C11/SDK consumers and direct-linked
+plugins; pass -NoLib to build only the self-contained ba.exe binary.
 
 Environment overrides:
   BLOOD / BA_BLOOD_BIN  Path to blood.exe
@@ -25,6 +26,7 @@ param(
     [switch] $CloudMock,
     [switch] $Dev,
     [switch] $SkipLib,
+    [switch] $NoLib,
     [switch] $SkipBlood
 )
 
@@ -176,16 +178,13 @@ function Enter-BuildLock([string] $Path) {
     }
 }
 
-function Assert-HostArtifacts([string] $Dll, [string] $Ba, [string] $Daemon, [bool] $IsCloudMock, [bool] $BloodSkipped, [string] $Marker) {
+function Assert-HostArtifacts([string] $Dll, [string] $Ba, [bool] $IsCloudMock, [bool] $BloodSkipped, [bool] $OmitLib, [string] $Marker) {
     if ($IsCloudMock) {
         $targets = @()
         if (-not $BloodSkipped) {
             $targets += $Ba
-            $targets += $Daemon
-        } else {
-            foreach ($candidate in @($Ba, $Daemon)) {
-                if (Test-Path -LiteralPath $candidate -PathType Leaf) { $targets += $candidate }
-            }
+        } elseif (Test-Path -LiteralPath $Ba -PathType Leaf) {
+            $targets += $Ba
         }
         foreach ($target in $targets) {
             if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
@@ -196,14 +195,14 @@ function Assert-HostArtifacts([string] $Dll, [string] $Ba, [string] $Daemon, [bo
             }
         }
     } else {
-        $targets = @($Dll)
+        $targets = @()
+        if (-not $OmitLib) {
+            $targets += $Dll
+        }
         if (-not $BloodSkipped) {
             $targets += $Ba
-            $targets += $Daemon
-        } else {
-            foreach ($candidate in @($Ba, $Daemon)) {
-                if (Test-Path -LiteralPath $candidate -PathType Leaf) { $targets += $candidate }
-            }
+        } elseif (Test-Path -LiteralPath $Ba -PathType Leaf) {
+            $targets += $Ba
         }
         foreach ($target in $targets) {
             if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
@@ -314,10 +313,11 @@ Copy-Item -LiteralPath ([IO.Path]::Combine($repoRoot, 'blood', 'ba-ffi', 'includ
 $dstDll = [IO.Path]::Combine($binDir, 'ba_ffi.dll')
 $dstLib = [IO.Path]::Combine($libDir, 'ba_ffi.dll.lib')
 $baOut = [IO.Path]::Combine($binDir, 'ba.exe')
-$daemonOut = [IO.Path]::Combine($binDir, 'ba-daemon.exe')
+$staleDaemon = [IO.Path]::Combine($binDir, 'ba-daemon.exe')
 $mockMarker = 'BAKU_FARM_MOCK_HTTP'
 
-if (-not $SkipBlood -or -not $SkipLib) {
+$skipLibEffective = $SkipLib.IsPresent -or $NoLib.IsPresent
+if (-not $SkipBlood -or -not $skipLibEffective) {
     $pinnedBlood = Get-PinnedBloodVersion
     $bloodBin = Resolve-Blood $Blood $pinnedBlood
     $bloodMode = if ($Dev) { '--dev' } else { '--release' }
@@ -337,7 +337,6 @@ if (-not $SkipBlood -or -not $SkipLib) {
     $stageLibDir = [IO.Path]::Combine($stageDir, 'lib')
     $workDll = $dstDll
     $workBa = $baOut
-    $workDaemon = $daemonOut
     $stageImportLib = $null
     $lockPath = $null
     $lockStream = $null
@@ -383,24 +382,24 @@ if (-not $SkipBlood -or -not $SkipLib) {
             }
             New-Item -ItemType Directory -Force -Path $stageBinDir, $stageLibDir | Out-Null
 
-            if (-not $SkipLib) {
-                $workDll = [IO.Path]::Combine($stageBinDir, 'ba_ffi.dll')
-                Write-Output "[build-blood-host] building blood/ba-ffi -> $dstDll"
-                & $bloodBin @bloodArgs build blood/ba-ffi --emit cdylib $bloodMode -o $workDll
-                if ($LASTEXITCODE -ne 0) {
-                    throw "blood build blood/ba-ffi failed (exit $LASTEXITCODE)"
+            if (-not $NoLib) {
+                if (-not $SkipLib) {
+                    $workDll = [IO.Path]::Combine($stageBinDir, 'ba_ffi.dll')
+                    Write-Output "[build-blood-host] building blood/ba-ffi -> $dstDll"
+                    & $bloodBin @bloodArgs build blood/ba-ffi --emit cdylib $bloodMode -o $workDll
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "blood build blood/ba-ffi failed (exit $LASTEXITCODE)"
+                    }
                 }
+                if (-not (Test-Path -LiteralPath $workDll -PathType Leaf)) {
+                    throw "missing built library: $dstDll"
+                }
+                $stageImportLib = New-FfiImportLibrary $workDll $stageLibDir
             }
-            if (-not (Test-Path -LiteralPath $workDll -PathType Leaf)) {
-                throw "missing built library: $dstDll"
-            }
-            $stageImportLib = New-FfiImportLibrary $workDll $stageLibDir
 
             if (-not $SkipBlood) {
                 $workBa = [IO.Path]::Combine($stageBinDir, 'ba.exe')
-                $workDaemon = [IO.Path]::Combine($stageBinDir, 'ba-daemon.exe')
                 $baEntry = 'ba_cli.main'
-                $daemonEntry = 'ba_daemon.main'
                 if ($CloudMock) {
                     if (-not (Test-Path -LiteralPath $cloudMockPath -PathType Leaf)) {
                         throw "missing $cloudMockPath"
@@ -425,29 +424,34 @@ if (-not $SkipBlood -or -not $SkipLib) {
                 if ($LASTEXITCODE -ne 0) {
                     throw "blood build $baEntry failed (exit $LASTEXITCODE)"
                 }
-                Write-Output "[build-blood-host] building $daemonEntry -> $daemonOut"
-                & $bloodBin @bloodArgs build $daemonEntry $bloodMode -o $workDaemon
-                if ($LASTEXITCODE -ne 0) {
-                    throw "blood build $daemonEntry failed (exit $LASTEXITCODE)"
-                }
             }
         } finally {
             Pop-Location
         }
 
         # Fail closed marker checks run on staged artifacts before they are installed.
-        Assert-HostArtifacts $workDll $workBa $workDaemon $CloudMock.IsPresent $SkipBlood.IsPresent $mockMarker
+        Assert-HostArtifacts $workDll $workBa $CloudMock.IsPresent $SkipBlood.IsPresent $NoLib.IsPresent $mockMarker
 
-        if (-not $SkipLib) {
-            Move-Item -LiteralPath $workDll -Destination $dstDll -Force
+        if ($NoLib) {
+            foreach ($stale in @($dstDll, $dstLib)) {
+                if (Test-Path -LiteralPath $stale) {
+                    Remove-Item -LiteralPath $stale -Force -ErrorAction Stop
+                }
+            }
+        } else {
+            if (-not $SkipLib) {
+                Move-Item -LiteralPath $workDll -Destination $dstDll -Force
+            }
+            if ($null -eq $stageImportLib -or -not (Test-Path -LiteralPath $stageImportLib -PathType Leaf)) {
+                throw "missing generated import library for $dstDll"
+            }
+            Move-Item -LiteralPath $stageImportLib -Destination $dstLib -Force
         }
-        if ($null -eq $stageImportLib -or -not (Test-Path -LiteralPath $stageImportLib -PathType Leaf)) {
-            throw "missing generated import library for $dstDll"
-        }
-        Move-Item -LiteralPath $stageImportLib -Destination $dstLib -Force
         if (-not $SkipBlood) {
             Move-Item -LiteralPath $workBa -Destination $baOut -Force
-            Move-Item -LiteralPath $workDaemon -Destination $daemonOut -Force
+            if (Test-Path -LiteralPath $staleDaemon) {
+                Remove-Item -LiteralPath $staleDaemon -Force -ErrorAction Stop
+            }
         }
     } finally {
         try {
@@ -471,13 +475,20 @@ if (-not $SkipBlood -or -not $SkipLib) {
             }
         }
     }
-} elseif ($SkipBlood -and $SkipLib) {
+} elseif ($SkipBlood -and $skipLibEffective) {
     # Nothing is rebuilt, but still fail closed on the existing staged artifacts.
-    Assert-HostArtifacts $dstDll $baOut $daemonOut $CloudMock.IsPresent $SkipBlood.IsPresent $mockMarker
+    Assert-HostArtifacts $dstDll $baOut $CloudMock.IsPresent $SkipBlood.IsPresent $NoLib.IsPresent $mockMarker
+    if ($NoLib) {
+        foreach ($stale in @($dstDll, $dstLib)) {
+            if (Test-Path -LiteralPath $stale) {
+                Remove-Item -LiteralPath $stale -Force -ErrorAction Stop
+            }
+        }
+    }
 }
 
 Write-Output "[build-blood-host] staged in $outDir"
-foreach ($p in @($dstDll, $dstLib, $baOut, $daemonOut)) {
+foreach ($p in @($dstDll, $dstLib, $baOut)) {
     if (Test-Path -LiteralPath $p -PathType Leaf) {
         $item = Get-Item -LiteralPath $p
         Write-Output ("  {0} ({1:N0} bytes)" -f $item.FullName, $item.Length)

@@ -1161,16 +1161,9 @@ priv fn i5_resolve_cloud_ba(h: Harness) -> (str, str) needs { ChaosOs, std.sys.E
     let raw = if h.cfg.cloud_ba_bin.len() > 0u64 { h.cfg.cloud_ba_bin.clone() } else { h.cfg.home.ba_bin.clone() }
     let bin = i_resolve_bin(raw.clone(), "cloud-ba")?
     if !i5_bin_has_marker(bin.clone()) {
-        fail cerr("--cloud-ba ${bin} is missing BAKU_FARM_MOCK_HTTP marker (build ba/ba-daemon with tools/build-blood-host.sh --cloud-mock)")
+        fail cerr("--cloud-ba ${bin} is missing BAKU_FARM_MOCK_HTTP marker (build ba with tools/build-blood-host.sh --cloud-mock)")
     }
-    let daemon = swm_sibling_daemon(bin.clone())?
-    if !fs_is_file(daemon.clone()) {
-        fail cerr("cloud-ba sibling ba-daemon not found: ${daemon}")
-    }
-    if !i5_bin_has_marker(daemon.clone()) {
-        fail cerr("cloud ba-daemon ${daemon} is missing BAKU_FARM_MOCK_HTTP marker")
-    }
-    (bin, daemon)
+    (bin.clone(), bin)
 }
 
 priv fn i5_best_effort_down(mut env: IsolatedHome) needs { ChaosOs, std.sys.Env, std.sys.Fs } {

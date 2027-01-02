@@ -73,6 +73,9 @@ pub const DIRECT_WS_SUBDIR: str = "ws-direct"
 pub const DIRECT_LOCK_NAME: str = "compiler-direct.lock"
 pub const DIRECT_SDK_DOMAIN: str = "baku-blood-direct-sdk/v1"
 pub const DIRECT_ARTIFACT_DOMAIN: str = "baku-blood-direct-artifact/v2"
+pub const HOTLOAD_WS_SUBDIR: str = "ws-hotload"
+pub const HOTLOAD_SDK_DOMAIN: str = "baku-blood-hotload-sdk/v1"
+pub const HOTLOAD_ARTIFACT_DOMAIN: str = "baku-blood-hotload-artifact/v1"
 
 pub struct CompiledBlood {
     pub plugin_path: str,
@@ -201,6 +204,75 @@ pub fn generate_direct_entry(ns: str, abi_tag: u64) -> str {
     s.push("                status\n")
     s.push("            }\n")
     s.push("        }\n")
+    s.push("    }\n")
+    s.push("}\n")
+    s
+}
+
+/// Manifest for self-contained CLI installs without a sibling `libba_ffi`:
+/// compiles the embedded `hotload_shim.c` so `ba_*` calls dispatch through the
+/// in-process `BaHostApi*` passed to `ba_blood_entry`.
+pub fn hotload_baku_package_manifest() -> str {
+    let s = "Package {\n"
+    s.push("    name: \"baku\"\n")
+    s.push("    version: \"0.1.0\"\n")
+    s.push("    ffi: .Some { value: Ffi {\n")
+    s.push("        symbols: [\n")
+    s.push("            \"ba_hotload_*\", \"ba_host_arg_*\",\n")
+    s.push("            \"ba_scene_*\", \"ba_edit_*\", \"ba_mesh_*\", \"ba_shader_*\", \"ba_object_*\",\n")
+    s.push("            \"ba_light_*\", \"ba_anim_*\", \"ba_material_*\", \"ba_collection_*\",\n")
+    s.push("            \"ba_image_*\", \"ba_texture_*\", \"ba_camera_*\", \"ba_spatial_*\", \"ba_visual_diff*\",\n")
+    s.push("            \"ba_ext_*\", \"ba_actor_*\", \"ba_curves_*\", \"ba_armature_*\", \"ba_cloth_*\", \"ba_hair_*\",\n")
+    s.push("            \"ba_last_error\", \"ba_set_last_error\", \"ba_bytes_free\",\n")
+    s.push("            \"ba_geonodes_eval\", \"ba_anim_eval_frame\", \"ba_fluid_create\", \"ba_snow_*\", \"ba_garment_*\", \"ba_links_*\",\n")
+    s.push("            \"ba_fluid_step_ns\", \"ba_fluid_read_mask\", \"ba_fluid_free\",\n")
+    s.push("            \"ba_render_bsg1\", \"ba_render_bsg1_with_options\"\n")
+    s.push("        ]\n")
+    s.push("        common: Link {\n")
+    s.push("            c_sources: [\"hotload_shim.c\"]\n")
+    s.push("            include_dirs: [\"include\"]\n")
+    s.push("        }\n")
+    s.push("    } }\n")
+    s.push("}\n")
+    s
+}
+
+pub fn hotload_script_package_manifest(ext_pkgs: Vec<ExtPkg>) -> str {
+    let deps = Vec.new<str>()
+    deps.push("Dep { name: \"baku\", allow_ffi: true }")
+    for pkg in ext_pkgs {
+        deps.push("Dep { name: \"${pkg.name}\", allow_ffi: true }")
+    }
+    let joined = std.text.join(deps, ", ")
+    let s = "Package {\n"
+    s.push("    name: \"ba_script\"\n")
+    s.push("    deps: [${joined}]\n")
+    s.push("    ffi: .Some { value: Ffi {\n")
+    s.push("        symbols: [\"ba_blood_entry\"]\n")
+    s.push("    } }\n")
+    s.push("}\n")
+    s
+}
+
+pub fn generate_hotload_entry(ns: str) -> str {
+    let s = "namespace ${ns}\n\n"
+    s.push("@export(\"ba_blood_entry\")\n")
+    s.push("pub fn ba_blood_entry(api: u64, scene: u64) -> i32 {\n")
+    s.push("    provide { baku.Baku, baku.BakuExt, baku.Hotload, std.sys.Host } {\n")
+    s.push("        let status = try {\n")
+    s.push("            baku.hotload_begin(api)?\n")
+    s.push("            run(baku.Scene { handle: scene })?\n")
+    s.push("            baku.BA_OK\n")
+    s.push("        } catch {\n")
+    s.push("            baku.BaError { status, said } => {\n")
+    s.push("                if !said.is_empty() {\n")
+    s.push("                    baku.set_last_error(said)\n")
+    s.push("                }\n")
+    s.push("                status\n")
+    s.push("            }\n")
+    s.push("        }\n")
+    s.push("        baku.hotload_end()\n")
+    s.push("        status\n")
     s.push("    }\n")
     s.push("}\n")
     s
@@ -986,6 +1058,12 @@ pub fn discover_blood() -> str needs { ba_host.HostOs, std.sys.Env } fails { Com
     }
 
     if home_dir_env() is .Some(home) {
+        if std.os.windows() {
+            let pinned_bin = std.path.join(home, ".local/share/blood-${EXPECTED_BLOOD_VERSION}/bin/${exe_name}")
+            if is_exec_file(pinned_bin) {
+                return canonicalize_or(pinned_bin)
+            }
+        }
         let pinned = std.path.join(home, ".local/share/blood-${EXPECTED_BLOOD_VERSION}/${exe_name}")
         if is_exec_file(pinned) {
             return canonicalize_or(pinned)
@@ -1020,7 +1098,11 @@ pub fn discover_blood() -> str needs { ba_host.HostOs, std.sys.Env } fails { Com
     }
 }
 
-pub fn discover_libba_ffi(dll_ext: str) -> (str, str)
+/// Locate a sibling `libba_ffi.{so,dylib}` / `ba_ffi.dll.lib` for direct plugin
+/// linking. Fails closed when `BAKU_LIB_DIR` is explicitly set to a directory
+/// lacking the library; returns `.None` when `BAKU_LIB_DIR` is unset and no
+/// sibling library exists (e.g. the self-contained CLI release bundle).
+pub fn try_discover_libba_ffi(dll_ext: str) -> Option<(str, str)>
     needs { ba_host.HostOs, std.sys.Fs, std.sys.Env }
     fails { CompileFailure }
 {
@@ -1030,7 +1112,7 @@ pub fn discover_libba_ffi(dll_ext: str) -> (str, str)
         if is_file_path(cand) {
             let dir_c = canonicalize_or(explicit)
             let lib_c = canonicalize_or(cand)
-            return (dir_c, lib_c)
+            return .Some((dir_c, lib_c))
         }
         fail CompileFailure {
             message: "BAKU_LIB_DIR points to '${explicit}', which does not contain '${lib_name}'",
@@ -1059,10 +1141,21 @@ pub fn discover_libba_ffi(dll_ext: str) -> (str, str)
         if is_file_path(cand) {
             let dir_c = canonicalize_or(dir)
             let lib_c = canonicalize_or(cand)
-            return (dir_c, lib_c)
+            return .Some((dir_c, lib_c))
         }
     }
 
+    .None
+}
+
+pub fn discover_libba_ffi(dll_ext: str) -> (str, str)
+    needs { ba_host.HostOs, std.sys.Fs, std.sys.Env }
+    fails { CompileFailure }
+{
+    if try_discover_libba_ffi(dll_ext)? is .Some(found) {
+        return found
+    }
+    let lib_name = if std.os.windows() { "ba_ffi.dll.lib" } else { "libba_ffi.${dll_ext}" }
     fail CompileFailure {
         message: "cannot locate '${lib_name}' for direct Blood linking (searched $$BAKU_LIB_DIR, <exe>/../lib, <exe>/lib, and <exe>)",
         fix_hint: "Set BAKU_LIB_DIR to the directory containing ${lib_name}.",
@@ -1126,6 +1219,35 @@ fn load_sdk_files() -> Vec<SdkFile> fails { CompileFailure } {
         }
         out.push(SdkFile { name: move name, content: move content })
     }
+    out
+}
+
+priv fn load_sdk_files_for(use_hotload: bool) -> Vec<SdkFile> fails { CompileFailure } {
+    let out = load_sdk_files()?
+    if !use_hotload {
+        return out
+    }
+    let hot_blood = ba_spec.hotload_blood()
+    let shim_c = ba_spec.hotload_shim_c()
+    let baku_h = try {
+        std.text.from_utf8(ba_spec.baku_h_bytes())?
+    } catch {
+        std.Malformed { .. } => fail CompileFailure {
+            message: "embedded baku.h is not valid UTF-8",
+            fix_hint: "",
+            is_toolchain: true,
+        }
+    }
+    if hot_blood.is_empty() || shim_c.is_empty() || baku_h.is_empty() {
+        fail CompileFailure {
+            message: "embedded Blood hotload SDK is incomplete (missing hotload.blood, hotload_shim.c, or baku.h)",
+            fix_hint: "",
+            is_toolchain: true,
+        }
+    }
+    out.push(SdkFile { name: "hotload.blood".clone(), content: move hot_blood })
+    out.push(SdkFile { name: "hotload_shim.c".clone(), content: move shim_c })
+    out.push(SdkFile { name: "include/baku.h".clone(), content: move baku_h })
     out
 }
 
@@ -1360,7 +1482,14 @@ fn ensure_direct_workspace_staged(
     write_text_checked(std.path.join(ws_dir, "workspace.blood"), ws_manifest)?
     write_text_checked(baku_pkg, baku_manifest)?
     for f in sdk_files {
-        write_text_checked(std.path.join(baku_dir, f.name), f.content)?
+        let dst = if f.name == "include/baku.h" {
+            let inc_dir = std.path.join(baku_dir, "include")
+            mkdir_all_checked(inc_dir)?
+            std.path.join(inc_dir, "baku.h")
+        } else {
+            std.path.join(baku_dir, f.name)
+        }
+        write_text_checked(dst, f.content)?
     }
     write_text_checked(script_pkg, script_manifest)?
 
@@ -1481,6 +1610,7 @@ fn compile_under_lock(
     t0: u64,
     runtime_root: str,
     cache_dir: str,
+    ws_subdir: str,
     artifact_path: str,
     artifact_hash: str,
     dll_ext: str,
@@ -1511,7 +1641,7 @@ fn compile_under_lock(
         }
     }
 
-    let ws_dir = std.path.join(cache_dir, DIRECT_WS_SUBDIR)
+    let ws_dir = std.path.join(cache_dir, ws_subdir)
     ensure_direct_workspace_staged(
         ws_dir,
         combined_sdk_hex,
@@ -1566,28 +1696,31 @@ fn compile_under_lock(
     argv.push("-o")
     argv.push(tmp_so.clone())
 
-    let path_sep = if std.os.windows() { ";" } else { ":" }
-    let lib_path_val = match env_nonempty("LIBRARY_PATH") {
-        .Some(existing) => "${lib_dir}${path_sep}${existing}",
-        .None => lib_dir.clone(),
-    }
     let env_kv = Vec.new<str>()
     // A caller's BLOOD_DB is bound to a single workspace path; clear it so
-    // ws-direct keeps its own store under BLOOD_CACHE_DIR and never collides
-    // with daemon-staged workspaces or the caller's project store.
+    // the staged workspace keeps its own store under BLOOD_CACHE_DIR and never
+    // collides with daemon-staged workspaces or the caller's project store.
     ba_host.push_kv(mut env_kv, "BLOOD_DB", "")
-    ba_host.push_kv(mut env_kv, "LIBRARY_PATH", lib_path_val)
+    if !lib_dir.is_empty() {
+        let path_sep = if std.os.windows() { ";" } else { ":" }
+        let lib_path_val = match env_nonempty("LIBRARY_PATH") {
+            .Some(existing) => "${lib_dir}${path_sep}${existing}",
+            .None => lib_dir.clone(),
+        }
+        ba_host.push_kv(mut env_kv, "LIBRARY_PATH", lib_path_val)
+        if std.os.windows() {
+            let msvc_lib_val = match env_nonempty("LIB") {
+                .Some(existing) => "${lib_dir};${existing}",
+                .None => lib_dir.clone(),
+            }
+            ba_host.push_kv(mut env_kv, "LIB", msvc_lib_val)
+        }
+    }
     if env_nonempty("BLOOD_CACHE_DIR") is .None {
         let compile_cache_dir = std.path.join(runtime_root, BLOOD_COMPILE_CACHE_SUBDIR)
         mkdir_all_checked(compile_cache_dir)?
+        let _ = ba_commands.blood_compile.ensure_private_blood_cache_dir(runtime_root)
         ba_host.push_kv(mut env_kv, "BLOOD_CACHE_DIR", compile_cache_dir)
-    }
-    if std.os.windows() {
-        let msvc_lib_val = match env_nonempty("LIB") {
-            .Some(existing) => "${lib_dir};${existing}",
-            .None => lib_dir.clone(),
-        }
-        ba_host.push_kv(mut env_kv, "LIB", msvc_lib_val)
     }
 
     let rc = ba_host.run_process_raw(
@@ -1660,6 +1793,35 @@ pub fn compile_or_cached_direct(
     needs { ba_host.HostOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs }
     fails { CompileFailure }
 {
+    compile_or_cached_inner(runtime_root, source, display_name, modules, project_cwd, false)?
+}
+
+/// Compile or reuse a cached Blood script plugin using the embedded in-process
+/// `BaHostApi*` hotload shim (`ba_blood_entry`), requiring no `libba_ffi` on disk.
+pub fn compile_or_cached_hotload(
+    runtime_root: str,
+    source: str,
+    display_name: str,
+    modules: Vec<LocalModule>,
+    project_cwd: str,
+) -> CompiledBlood
+    needs { ba_host.HostOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs }
+    fails { CompileFailure }
+{
+    compile_or_cached_inner(runtime_root, source, display_name, modules, project_cwd, true)?
+}
+
+priv fn compile_or_cached_inner(
+    runtime_root: str,
+    source: str,
+    display_name: str,
+    modules: Vec<LocalModule>,
+    project_cwd: str,
+    use_hotload: bool,
+) -> CompiledBlood
+    needs { ba_host.HostOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs }
+    fails { CompileFailure }
+{
     let t0 = rt_monotonic_ns()
     let blood_bin = discover_blood()?
     let blood_stamp = file_stamp_of(blood_bin)
@@ -1687,17 +1849,38 @@ pub fn compile_or_cached_direct(
         "linux-unknown"
     }
     let dll_ext = dll_ext_for_os_arch(os_arch)
-    let lib_info = discover_libba_ffi(dll_ext)?
-    let lib_dir = lib_info.0
-    let lib_path = lib_info.1
-    let lib_stamp = file_stamp_of(lib_path)
+    let lib_dir = ""
+    let lib_path = ""
+    let lib_stamp = ""
+    if use_hotload {
+        if ba_host.current_exe() is .Some(exe_raw) {
+            lib_path = canonicalize_or(exe_raw)
+            lib_stamp = file_stamp_of(lib_path)
+        }
+    } else {
+        let lib_info = discover_libba_ffi(dll_ext)?
+        lib_dir = lib_info.0
+        lib_path = lib_info.1
+        lib_stamp = file_stamp_of(lib_path)
+    }
     let abi_tag = rt_direct_abi_tag()
+    let sdk_domain = if use_hotload { HOTLOAD_SDK_DOMAIN } else { DIRECT_SDK_DOMAIN }
+    let ws_subdir = if use_hotload { HOTLOAD_WS_SUBDIR } else { DIRECT_WS_SUBDIR }
+    let sdk_hash_name = if use_hotload { ".sdk-hotload-hash" } else { ".sdk-direct-hash" }
 
     let ext_pkgs = load_ext_packages(project_cwd)
-    let baku_manifest = direct_baku_package_manifest()
+    let baku_manifest = if use_hotload {
+        hotload_baku_package_manifest()
+    } else {
+        direct_baku_package_manifest()
+    }
     let empty_exts = Vec.new<ExtPkg>()
     let base_ws_manifest = direct_workspace_manifest(empty_exts)
-    let base_script_manifest = direct_script_package_manifest(empty_exts)
+    let base_script_manifest = if use_hotload {
+        hotload_script_package_manifest(empty_exts)
+    } else {
+        direct_script_package_manifest(empty_exts)
+    }
     let ws_manifest = if ext_pkgs.is_empty() {
         base_ws_manifest.clone()
     } else {
@@ -1705,15 +1888,17 @@ pub fn compile_or_cached_direct(
     }
     let script_manifest = if ext_pkgs.is_empty() {
         base_script_manifest.clone()
+    } else if use_hotload {
+        hotload_script_package_manifest(ext_pkgs)
     } else {
         direct_script_package_manifest(ext_pkgs)
     }
 
-    // Cache the embedded SDK BLAKE3 digest keyed by domain, os_arch, libba_ffi
+    // Cache the embedded SDK BLAKE3 digest keyed by domain, os_arch, host/libba_ffi
     // path/stamp, abi_tag, and base manifests so warm artifact cache hits avoid
-    // copying and decoding all SDK .blood files over FFI while never going stale.
+    // copying and decoding all SDK files while never going stale.
     let sdk_key_input = build_sdk_cache_key_input(
-        DIRECT_SDK_DOMAIN,
+        sdk_domain,
         os_arch,
         lib_path,
         lib_stamp,
@@ -1723,7 +1908,7 @@ pub fn compile_or_cached_direct(
         base_script_manifest,
     )
     let sdk_key_hex = blake3_hex_of(sdk_key_input)
-    let sdk_hash_path = std.path.join(cache_dir, ".sdk-direct-hash")
+    let sdk_hash_path = std.path.join(cache_dir, sdk_hash_name)
     let sdk_hash_prefix = "${sdk_key_hex}\n"
     let cached_base_sdk = match read_text_opt(sdk_hash_path) {
         .Some(raw) => if raw.starts_with(sdk_hash_prefix) && raw.len() == sdk_hash_prefix.len() + 64 {
@@ -1738,10 +1923,10 @@ pub fn compile_or_cached_direct(
     let base_sdk_hex = if !cached_base_sdk.is_empty() {
         cached_base_sdk
     } else {
-        loaded_sdk = load_sdk_files()?
+        loaded_sdk = load_sdk_files_for(use_hotload)?
         has_loaded_sdk = true
         let base_buf = std.bytes.Bytes.new()
-        base_buf.push_str(DIRECT_SDK_DOMAIN)
+        base_buf.push_str(sdk_domain)
         base_buf.push_byte(0)
         base_buf.push_str(os_arch)
         base_buf.push_byte(0)
@@ -1823,9 +2008,13 @@ pub fn compile_or_cached_direct(
         let pm = prepare_module_source(m.content, ns, ext_pkg_names, local_mod_names)
         prepared_modules.push(LocalModule { rel: m.rel.clone(), content: move pm })
     }
-    let entry_source = generate_direct_entry(ns, abi_tag)
+    let entry_source = if use_hotload {
+        generate_hotload_entry(ns)
+    } else {
+        generate_direct_entry(ns, abi_tag)
+    }
 
-    let hash_input = build_direct_artifact_hash_input(
+    let raw_hash_input = build_direct_artifact_hash_input(
         os_arch,
         combined_sdk_hex,
         blood_stamp,
@@ -1835,6 +2024,15 @@ pub fn compile_or_cached_direct(
         entry_source,
         prepared_modules,
     )
+    let hash_input = if use_hotload {
+        let hb = std.bytes.Bytes.new()
+        hb.push_str(HOTLOAD_ARTIFACT_DOMAIN)
+        hb.push_byte(0)
+        hb.push_bytes(raw_hash_input.view_of())
+        std.bytes.Bytes.into_vec(move hb)
+    } else {
+        raw_hash_input
+    }
     let artifact_hash = blake3_hex_of(hash_input)
     let artifact_path = std.path.join(cache_dir, "${artifact_hash}.${dll_ext}")
 
@@ -1859,11 +2057,12 @@ pub fn compile_or_cached_direct(
     }
 
     let res: Result<CompiledBlood, CompileFailure> = try {
-        let sdk_files = if has_loaded_sdk { loaded_sdk } else { load_sdk_files()? }
+        let sdk_files = if has_loaded_sdk { loaded_sdk } else { load_sdk_files_for(use_hotload)? }
         let compiled = compile_under_lock(
             t0,
             runtime_root,
             cache_dir,
+            ws_subdir,
             artifact_path,
             artifact_hash,
             dll_ext,

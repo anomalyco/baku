@@ -60,21 +60,22 @@ pub fn exe_dir() -> Option<str> needs { ba_host.HostOs } {
     parent_dir(resolved)
 }
 
-/// Locate the `ba-daemon` binary:
+/// Locate the executable used to launch daemon mode (`ba daemon serve ...`):
 /// 1. `$BAKU_DAEMON_BIN`
-/// 2. `<exe_dir>/ba-daemon`
+/// 2. the currently running `ba` executable (canonicalized when possible)
 pub fn find_sibling_daemon() -> Option<str> needs { ba_host.HostOs, std.sys.Env } {
     if std.sys.Env.var("BAKU_DAEMON_BIN") is .Some(p) {
         if is_exec(p) {
             return .Some(canonical_or_self(p))
         }
     }
-    let .Some(dir) = exe_dir() else {
-        return .None
-    }
-    let cand = std.path.join(dir, "ba-daemon${std.os.EXE_SUFFIX}")
-    if is_exec(cand) {
-        return .Some(cand)
+    if ba_host.current_exe() is .Some(exe) {
+        if !exe.is_empty() {
+            let resolved = canonical_or_self(exe)
+            if is_exec(resolved) {
+                return .Some(resolved)
+            }
+        }
     }
     .None
 }

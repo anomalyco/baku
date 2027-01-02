@@ -323,7 +323,24 @@ pub fn ba_cli_root_stock_windows() -> i32 {
     }
 }
 
+pub fn is_daemon_dispatch_argv(argv: [str]) -> bool {
+    if argv.len() == 0u64 {
+        return false
+    }
+    if argv.len() >= 2u64 && argv[0u64] == "daemon" && argv[1u64] == "serve" {
+        return true
+    }
+    let first = argv[0u64]
+    first == "--render-worker" || ba_daemon.is_farm_flag(first)
+}
+
 pub fn main() -> u8 {
+    let argv = provide { std.sys.SystemEnv } { std.os.args() }
+    if is_daemon_dispatch_argv(argv) {
+        return provide { ba_daemon.DaemonRoot } {
+            ba_daemon.run_main()
+        }
+    }
     provide { CliRoot } {
         exit_u8(CliRoot.run_stock())
     }
