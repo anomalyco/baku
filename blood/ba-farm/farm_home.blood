@@ -134,18 +134,19 @@ priv fn hm_auth_hello(cfg: HomeCfg, trust: view std.sync.Shared<std.sync.Mutex<T
             out.is_cloud = true
             let may = std.sync.Shared.with_mutex(trust, { t => trust_may_bind_cloud(t, Hash32 { raw: peer }) })
             if !may { out.code = "unauthorized".clone(); out.reason = "cloud invite refused for this identity".clone(); return out }
-            let pre = std.sync.Shared.with_mutex(broker, { st => hm_cloud_precheck(st, hm.invite_id, peer, raw, now_s) })
-            if !pre { out.code = "unauthorized".clone(); out.reason = "cloud invitation is invalid, expired, or consumed".clone(); return out }
-            let bound = std.sync.Shared.with_mutex(broker, { mut st => broker_bind_cloud_invite(mut st, hm.invite_id, peer, now_s) })
-            if !bound { out.code = "unauthorized".clone(); out.reason = "cloud invitation was already consumed".clone(); return out }
-            let tres = std.sync.Shared.with_mutex(trust, { mut t => hm_redeem_cloud(mut t, Hash32 { raw: peer }, hm.invite_id, raw) }); match tres {
-                .Ok(_) => { out.ok = true; out.invite_id = .Some(hm.invite_id); out.code = "".clone(); out.reason = "".clone()
-                    out.expires_at_s = std.sync.Shared.with_mutex(broker, { st => hm_grant_expires(st, hm.invite_id) }); return out },
-                .Err(e) => { let _ = std.sync.Shared.with_mutex(broker, { mut st => broker_revoke_cloud_invite(mut st, hm.invite_id) })
-                    out.code = "unauthorized".clone(); out.reason = e.message; return out }, } }
+            let cres: (u8, u64, str) = std.sync.Shared.with_mutex(broker, { mut st =>
+                if !hm_cloud_precheck(st, hm.invite_id, peer, raw, now_s) { return (1u8, 0u64, "cloud invitation is invalid, expired, or consumed".clone()) }
+                if !broker_bind_cloud_invite(mut st, hm.invite_id, peer, now_s) { return (1u8, 0u64, "cloud invitation was already consumed".clone()) }
+                match std.sync.Shared.with_mutex(trust, { mut t => hm_redeem_cloud(mut t, Hash32 { raw: peer }, hm.invite_id, raw) }) {
+                    .Ok(_) => (0u8, hm_grant_expires(st, hm.invite_id), "".clone()),
+                    .Err(e) => { let _ = broker_revoke_cloud_invite(mut st, hm.invite_id); (1u8, 0u64, e.message) }, } })
+            if cres.0 == 0u8 { out.ok = true; out.invite_id = .Some(hm.invite_id); out.code = "".clone(); out.reason = "".clone(); out.expires_at_s = cres.1; return out }
+            out.code = "unauthorized".clone(); out.reason = cres.2; return out }
         out.is_cloud = false; out.invite_id = .Some(hm.invite_id)
-        let tres = std.sync.Shared.with_mutex(trust, { mut t => hm_redeem_lan(mut t, Hash32 { raw: peer }, hm.invite_id, raw) }); match tres {
-            .Ok(_) => { let _ = std.sync.Shared.with_mutex(broker, { mut st => { broker_unrevoke_peer(mut st, peer); true } }); out.ok = true; out.code = "".clone(); out.reason = "".clone(); return out },
+        let tres = std.sync.Shared.with_mutex(broker, { mut st =>
+            let r = std.sync.Shared.with_mutex(trust, { mut t => hm_redeem_lan(mut t, Hash32 { raw: peer }, hm.invite_id, raw) })
+            if r is .Ok(_) { broker_unrevoke_peer(mut st, peer) }; r }); match tres {
+            .Ok(_) => { out.ok = true; out.code = "".clone(); out.reason = "".clone(); return out },
             .Err(e) => { if e.kind == .Timeout { out.code = "invite_expired".clone() } else if e.kind == .NotFound { out.code = "invite_invalid".clone() }
                 out.reason = e.message; return out }, } }
     let cloud = std.sync.Shared.with_mutex(broker, { st => hm_cloud_bound_info(st, peer, now_ms, now_s) })
@@ -226,18 +227,9 @@ pub fn home_publish_status_now(broker: view std.sync.Shared<std.sync.Mutex<Broke
 pub fn home_broadcast_revoke(net: NetHandle, peer: [u8; 32], reason: str, events: [SchedEvent], revoked_jobs: [u64],
     broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
     auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>) needs { std.sys.Clock } {
-    let now_ms = hm_now_ms(); let owner = hm_upload_owner(peer)
-    let jobs = std.sync.Shared.with_mutex(broker, { mut st =>
-        let js = Vec.new<u64>(); for i in 0..revoked_jobs.len() { if !js.contains(revoked_jobs[i]) { js.push(revoked_jobs[i]) } }
-        let (more_evs, more_jobs) = broker_peer_revoke(mut st, peer, now_ms)
-        for i in 0..more_jobs.len() { if !js.contains(more_jobs[i]) { js.push(more_jobs[i]) } }
-        let _ = std.sync.Shared.with_mutex(cas, { mut c => c.revoke_peer(peer); let _ = c.unpin_owner(owner.clone()); true })
-        let _ = std.sync.Shared.with_mutex(auth, { mut a => a.revoke_peer(peer); true })
-        home_dispatch_sched_events(net, events); home_dispatch_sched_events(net, more_evs.view_of())
-        for i in 0..js.len() { let _ = broker_revoke_swarm_in_lock(st, net, auth, js[i]) }
-        js })
-    let _ = hm_send(net, peer, ControlMsg.Revoke { peer_id: peer, reason: reason.clone() }); sleep_ms(20u64); net.disconnect_peer(peer)
-    broker_reissue_swarm_grants(net, broker, auth, jobs.view_of()) }
+    let now_ms = hm_now_ms()
+    let jobs = std.sync.Shared.with_mutex(broker, { mut st => broker_revoke_peer_in_lock(mut st, net, cas, auth, peer, events, revoked_jobs, now_ms) })
+    broker_finish_peer_revoke(net, broker, auth, peer, reason, jobs.view_of(), 20u64) }
 priv fn hm_complete_fail(net: NetHandle, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
     paths: FarmPaths, pid: u32, peer: [u8; 32], task_id: u64, lease_token: u64, outputs: Vec<WireBlob>,
@@ -415,7 +407,7 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                                 code: aout.code.clone(), reason: aout.reason.clone(), meta: Vec.new<u8>() })
                                             hm_revoke_full(net, peer, aout.reason.clone(), broker, cas, auth, now_ms); hm_sess_remove(mut sessions, peer); dirty = true
                                         } else { hm_send_reject(net, cfg.home_id, cfg.epoch, peer, aout.code, aout.reason); net.disconnect_peer(peer) }; continue }
-                                    if !aout.is_cloud && invite_token.len() > 0u64 { let _ = std.sync.Shared.with_mutex(auth, { mut a => { a.unrevoke_peer(peer); true } }) }
+                                    if !aout.is_cloud && invite_token.len() > 0u64 { let _ = std.sync.Shared.with_mutex(broker, { st => { if !st.revoked_peers.contains(peer) { let _ = std.sync.Shared.with_mutex(auth, { mut a => { a.unrevoke_peer(peer); true } }) }; true } }) }
                                     let bp = BrokerPeer.new(peer, epoch, now_ms); bp.role_cloud = aout.is_cloud; bp.ephemeral = hm.ephemeral
                                     bp.name = hm_peer_label(cfg.policy.clone(), peer, hm.hostname.clone(), os_abi.clone())
                                     bp.hostname = hm.hostname.clone(); bp.bsg1 = hm.bsg1.clone(); bp.devices = hm.devices.clone()

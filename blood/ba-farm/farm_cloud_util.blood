@@ -78,3 +78,87 @@ priv fn cf_estimate_or_forward(env: FarmEnv, g: cf_Globals, opts: PoolUpOpts) ->
     if parts.len() >= 2u64 && parts[0u64] == "error" { return .Err(farm_err(.Invalid, parts[1u64].clone())) }
     .Err(farm_err(.Protocol, "invalid forwarded cloud estimate reply"))
 }
+
+priv fn cf_estimate_uplink_bps(env: FarmEnv, g: cf_Globals) -> f64 needs { std.sys.Env, std.sys.Fs } {
+    if FarmEnv.get(env.clone(), "BAKU_CLOUD_UPLINK_MBPS") is .Some(raw) {
+        let t = std.text.trim(raw)
+        let parsed = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => -1.0f64 }
+        if std.f64.is_finite(parsed) && parsed >= 0.1f64 {
+            let bps = parsed * 125000.0f64
+            if !std.f64.is_finite(bps) { return 4194304.0f64 }
+            return if bps < 50000.0f64 { 50000.0f64 } else { bps }
+        }
+    }
+    let paths = cf_paths_for_runtime(env, g.runtime_root.clone())
+    let raw_b = try { std.sys.Fs.read(paths.status_path())? } catch { _ => Vec.new<u8>() }
+    if raw_b.len() > 0u64 {
+        let doc = cfr_parse_json_val(std.text.from_utf8_lossy(raw_b.view_of()))
+        let snap = match doc.get_view("snapshot") { .Some(s) => s.to_owned(), .None => doc }
+        if snap.get_view("workers") is .Some(wn) {
+            let max_tx = 0u64; let k = 0u64
+            while wn.at_view(k) is .Some(it) {
+                let is_home = match it.get_view("id") { .Some(idv) => (idv.as_str() ?? "") == "home", .None => false }
+                if !is_home {
+                    if it.get_view("tx_bps") is .Some(tv) {
+                        let tx = tv.as_u64() ?? 0u64
+                        if tx > max_tx { max_tx = tx }
+                    }
+                }
+                k = k + 1u64
+            }
+            if max_tx >= 131072u64 { return max_tx.to_f64() }
+        }
+    }
+    4194304.0f64
+}
+
+priv fn cf_round3(v: f64) -> f64 {
+    if !std.f64.is_finite(v) || v <= 0.0f64 { return 0.0f64 }
+    if v >= 1.0e12f64 { return v }
+    std.f64.floor(v * 1000.0f64 + 0.5f64) / 1000.0f64
+}
+
+priv fn cf_fmt_dec1(v: f64) -> str {
+    let s = ""; std.text.push_f64(mut s, v, 1u8); s
+}
+
+priv fn cf_check_upload_eta(env: FarmEnv, g: cf_Globals, sel: cf_Selection,
+    pf_text: str, pretty: bool) -> Option<i32>
+    needs { FarmOs, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if sel.volume_id is .Some(vid) && vid.len() > 0u64 { return .None }
+    let pv = cfr_parse_json_val(pf_text)
+    let rv = match pv.get_view("result") { .Some(r) => r.to_owned(), .None => pv }
+    let scene_bytes = match rv.get_view("estimated_scene_bytes") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+    let local_s = match rv.get_view("estimated_local_render_s") { .Some(n) => n.as_f64() ?? 0.0f64, .None => 0.0f64 }
+    let frame_count = match rv.get_view("frame_count") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+    let local_dev = match rv.get_view("local_device") { .Some(n) => n.as_str() ?? "".clone(), .None => "".clone() }
+    if !std.f64.is_finite(local_s) || local_s <= 0.0f64 || scene_bytes == 0u64 { return .None }
+    let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), true)
+    let est_s = match pool_estimate(env.clone(), opts) { .Ok(s) => s, .Err(_) => return .None }
+    let ev = cfr_parse_json_val(est_s)
+    if ev.get_view("volume_id") is .Some(vn) && (vn.as_str() ?? "").len() > 0u64 { return .None }
+    let new_pods = match ev.get_view("new") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+    let uplink = cf_estimate_uplink_bps(env, g)
+    let upload_s = scene_bytes.to_f64() / uplink
+    if !std.f64.is_finite(upload_s) || upload_s <= local_s { return .None }
+    let msg = "Cloud preflight guard (upload_slower_than_local): estimated scene upload (~${cf_fmt_dec1(upload_s)}s for ${cf_fmt_dec1(scene_bytes.to_f64() / 1000000.0f64)} MB) exceeds estimated local render (~${cf_fmt_dec1(local_s)}s for ${frame_count} frame(s) on ${local_dev}); paid cloud GPUs would likely render 0 frames."
+    if new_pods > 0u64 && !sel.force_cloud {
+        let w = JsonWriter.new()
+        w.begin_obj(); w.field_bool("ok", false); w.key("error"); w.begin_obj()
+        w.field_str("code", "INVALID_STATE"); w.field_str("message", msg)
+        w.field_str("fix_hint", "Omit --provider to render locally, pass --cloud-only to render 100% on cloud GPUs, or pass --force-cloud to provision cloud GPUs anyway.")
+        w.key("details"); w.begin_obj()
+        w.field_str("reason", "upload_slower_than_local")
+        w.field_u64("estimated_scene_bytes", scene_bytes)
+        w.key("estimated_upload_s"); w.f64(cf_round3(upload_s))
+        w.key("estimated_local_render_s"); w.f64(cf_round3(local_s))
+        w.field_u64("frames", frame_count); w.field_str("local_device", local_dev)
+        w.end_obj(); w.field_bool("retryable", false); w.end_obj(); w.end_obj()
+        let text = if pretty { JsonWriter.finish_pretty(move w) } else { JsonWriter.finish(move w) }
+        cf_write_err("${text}\n")
+        let rc = ba_protocol.exit_code_for_str("INVALID_STATE")
+        return .Some(if rc != 0i32 { rc } else { 1i32 })
+    }
+    cf_write_err("warning: ${msg}\n")
+    .None
+}

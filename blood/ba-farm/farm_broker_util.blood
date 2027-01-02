@@ -483,7 +483,7 @@ pub fn broker_issue_permit_live(mut st: BrokerState, permit_id: Id16, session_id
         let .Some(gi) = bka_find_grant(st, iid) else { continue }
         let g = st.grants[gi]
         if g.session_id != session_id { return false }
-        if !bka_grant_live(g, now_s) { continue }
+        if !bka_grant_live(g, now_s) || !bka_permit_invite_ok(st, g, session_id) { continue }
         let stt = bka_inspect_invite(st, iid, now_s, now_ms)
         if stt != "idle" && stt != "busy" { continue }
         let .Some(ph) = g.bound_peer else { continue }
@@ -532,4 +532,92 @@ pub fn sw_recv_blob_checked(net: NetHandle, sid: u64, mut rx_buf: std.bytes.Byte
             .Timeout => (),
         }
     }
+}
+
+pub fn broker_revoke_peer_in_lock(mut st: BrokerState, net: NetHandle,
+    cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
+    peer: [u8; 32], events: [SchedEvent], revoked_jobs: [u64], now_ms: u64) -> Vec<u64> {
+    let owner = hm_upload_owner(peer)
+    let js = Vec.new<u64>()
+    for i in 0..revoked_jobs.len() { if !js.contains(revoked_jobs[i]) { js.push(revoked_jobs[i]) } }
+    let (more_evs, more_jobs) = broker_peer_revoke(mut st, peer, now_ms)
+    for i in 0..more_jobs.len() { if !js.contains(more_jobs[i]) { js.push(more_jobs[i]) } }
+    let _ = std.sync.Shared.with_mutex(cas, { mut c => c.revoke_peer(peer); let _ = c.unpin_owner(owner.clone()); true })
+    let _ = std.sync.Shared.with_mutex(auth, { mut a => a.revoke_peer(peer); true })
+    home_dispatch_sched_events(net, events)
+    home_dispatch_sched_events(net, more_evs.view_of())
+    for i in 0..js.len() { let _ = broker_revoke_swarm_in_lock(st, net, auth, js[i]) }
+    js
+}
+
+pub fn broker_finish_peer_revoke(net: NetHandle, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, peer: [u8; 32], reason: str,
+    jobs: [u64], wait_ms: u64) needs { std.sys.Clock } {
+    broker_reissue_swarm_grants(net, broker, auth, jobs)
+    if net.is_connected(peer) {
+        let _ = hm_send(net, peer, ControlMsg.Revoke { peer_id: peer, reason: reason.clone() })
+        let dl = sat_add_u64(now_mono_ms(), wait_ms)
+        while net.is_connected(peer) && now_mono_ms() < dl { sleep_ms(5u64) }
+    }
+    net.disconnect_peer(peer)
+}
+
+pub fn broker_finish_peer_revoke_stop(net: NetHandle, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, peer: [u8; 32], reason: str,
+    jobs: [u64], wait_ms: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Clock } {
+    broker_reissue_swarm_grants(net, broker, auth, jobs)
+    if net.is_connected(peer) {
+        let _ = hm_send(net, peer, ControlMsg.Revoke { peer_id: peer, reason: reason.clone() })
+        let dl = sat_add_u64(now_mono_ms(), wait_ms)
+        while net.is_connected(peer) && !dm_stop_get(stop) && now_mono_ms() < dl { sleep_ms(5u64) }
+    }
+    net.disconnect_peer(peer)
+}
+
+pub fn broker_revoke_invite_atomic(net: NetHandle,
+    broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    trust: view std.sync.Shared<std.sync.Mutex<TrustStore>>,
+    cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
+    id: Id16, fallback_peer: Option<[u8; 32]>, drop_grant: bool, set_terminated: bool)
+    -> (bool, Result<bool, FarmError>, Option<[u8; 32]>, Vec<u64>) needs { FarmOs, std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_mono_ms(); let id_hex = hex_16(id.raw)
+    std.sync.Shared.with_mutex(broker, { mut st =>
+        let hc = dma_broker_find_grant(st.clone(), id)
+        if set_terminated { let _ = broker_set_invite_health(mut st, id, "terminated".clone()) }
+        let bp: Option<[u8; 32]> = if hc {
+            let p = broker_revoke_cloud_invite(mut st, id)
+            if drop_grant { dma_drop_grant(mut st, id) }
+            p
+        } else { .None }
+        let p_opt = match bp { .Some(p) => Option.Some(p), .None => fallback_peer }
+        let tr = dma_trust_revoke(trust, id_hex.clone())
+        let js = match p_opt {
+            .Some(p) => {
+                let _ = dma_trust_revoke(trust, hex_32(p))
+                broker_revoke_peer_in_lock(mut st, net, cas, auth, p, Vec.new<SchedEvent>().view_of(), Vec.new<u64>().view_of(), now_ms)
+            },
+            .None => Vec.new<u64>(),
+        }
+        (hc, tr, p_opt, js)
+    })
+}
+
+pub fn broker_revoke_peer_atomic(net: NetHandle,
+    broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    trust: view std.sync.Shared<std.sync.Mutex<TrustStore>>,
+    cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
+    peer: [u8; 32]) -> (bool, Result<bool, FarmError>, Vec<u64>) needs { FarmOs, std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_mono_ms(); let phex = hex_32(peer)
+    std.sync.Shared.with_mutex(broker, { mut st =>
+        let tr = dma_trust_revoke(trust, phex.clone())
+        let tr_ok = match tr { .Ok(v) => v, .Err(_) => false }
+        let hc = dma_broker_find_peer_grant(st.clone(), peer)
+        let js = if tr_ok || hc {
+            broker_revoke_peer_in_lock(mut st, net, cas, auth, peer, Vec.new<SchedEvent>().view_of(), Vec.new<u64>().view_of(), now_ms)
+        } else { Vec.new<u64>() }
+        (hc, tr, js)
+    })
 }

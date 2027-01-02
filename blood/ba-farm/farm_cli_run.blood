@@ -387,9 +387,10 @@ pub fn cfarm_run_render(env: FarmEnv, globals_bsl: [u8], cmd: str, args: Vec<str
         let target_val = if target_trim.len() > 0u64 { target_trim } else { "linux-x86_64".clone() }
         ba_protocol.json_obj_set(mut pf_v, "_cloud_target", .Str { value: target_val })
     }
-    match FarmCli.session_call(globals_bsl.clone(), "render.farm_preflight".clone(), ba_protocol.json_encode_sorted(pf_v), 1u8) {
-        .Ok(_) => {}, .Err(t) => return cfr_err_tuple(t, pretty),
+    let pf_text = match FarmCli.session_call(globals_bsl.clone(), "render.farm_preflight".clone(), ba_protocol.json_encode_sorted(pf_v), 1u8) {
+        .Ok(s) => s, .Err(t) => return cfr_err_tuple(t, pretty),
     }
+    if !has_manual && !cloud_only { if cf_check_upload_eta(env.clone(), g.clone(), sel.clone(), pf_text, pretty) is .Some(rc) { return rc } }
     let lease_provider = ""; let lease_kw = 0u64; let ids_raw = ""; let permit = ""
     let lease_tags = Vec.new<str>(); let hold_fds = Vec.new<i32>()
     defer { if lease_provider.len() > 0u64 {

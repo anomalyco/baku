@@ -507,7 +507,7 @@ priv fn sw_fetch_core(net: NetHandle, cas: view std.sync.Shared<std.sync.Mutex<C
             for i in 0u64..missing.len() {
                 let d = missing[i]
                 if sw_flag_set(cancel) { return .Err(sw_cancelled()) }
-                if sw_revoked(auth, req.job_id, req.grant_issued) { return .Err(sw_cancelled()) }
+                if sw_revoked(auth, req.job_id, req.grant_issued) { if req.is_remote_only { return .Err(sw_cancelled()) }; remaining.push(d); continue }
                 let buf = std.bytes.Bytes.new()
                 if shared_cas_try_get(sd, d, mut buf) {
                     let raw = std.bytes.Bytes.into_vec(move buf)

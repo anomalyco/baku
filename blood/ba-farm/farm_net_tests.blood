@@ -2049,5 +2049,25 @@ test "ack_run_rpc_cancel_grant_and_permit_guards" {
         rpc.fail_inflight("disconnected from Home")
         assert rpc.poll_reply(id4) is .Some(_)
         assert rpc.take_pending().len() == 0u64
+        // 6. Disconnected yielded worker with 0 leases inspects as "reconnecting" (not "busy")
+        //    and does not poison a mixed permit; broker_expire_cloud_grants returns bound peers of revoked grants.
+        let p_yld = ed25519_pubkey(nt_seed(101u8))
+        let bpy = BrokerPeer.new(p_yld, 1u64, 251_000u64)
+        bpy.role_cloud = true; bpy.cluster_id = "C1".clone(); bpy.devices.push(.Cpu)
+        assert broker_peer_register(mut st, bpy, 251_000u64)
+        let inv_y = nt_id16(101u8)
+        assert broker_add_cloud_invite(mut st, "s1".clone(), inv_y, nt_hash32(nt_seed(102u8)), nt_hash32(nt_seed(103u8)), 251u64, 500u64, 500u64)
+        assert broker_bind_cloud_invite(mut st, inv_y, p_yld, 251u64)
+        assert broker_peer_set_status(mut st, p_yld, true, 0u64, "running".clone(), Vec.new<Route>())
+        assert broker_peer_disconnect(mut st, p_yld, 251_100u64)
+        assert broker_inspect_invite(st.clone(), inv_y, 251u64, 251_200u64) == "reconnecting"
+        let ymix = Vec.new<Id16>(); ymix.push(inv_y); ymix.push(inv_ok)
+        let pymix = nt_id16(102u8)
+        assert broker_issue_permit_live(mut st, pymix, "s1".clone(), ymix, 0u64, true, 251u64, 251_200u64)
+        let .Some(vpy) = broker_validate_permit(st.clone(), "s1".clone(), pymix, 251u64) else { assert false; return }
+        assert vpy.invite_ids.len() == 1u64 && id16_eq(vpy.invite_ids[0], inv_ok)
+        assert broker_set_invite_health(mut st, inv_ok, "terminated".clone())
+        let exp_rev = broker_expire_cloud_grants(mut st, 252u64)
+        assert exp_rev.contains(p_evil)
     }
 }

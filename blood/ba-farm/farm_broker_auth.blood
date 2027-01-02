@@ -116,7 +116,7 @@ priv fn bka_inspect_invite(st: BrokerState, id: Id16, now_s: u64, now_ms: u64) -
     let p = st.peers[pi].clone()
     if p.health_status == "terminated" { return "gone".clone() }
     let ins = st.sched.inspect_worker(ph)
-    if ins.state == .Busy || ins.active_leases > 0u64 || ins.state == .Yielded { return "busy".clone() }
+    if ins.state == .Busy || ins.active_leases > 0u64 || (p.connected && ins.state == .Yielded) { return "busy".clone() }
     if !p.connected {
         if broker_peer_reconnecting(p.clone(), now_ms) { return "reconnecting".clone() }
         return "gone".clone()
@@ -138,6 +138,14 @@ pub fn broker_health_invites(st: BrokerState, now_s: u64, now_ms: u64) -> Vec<(I
     }
     out
 }
+priv fn bka_permit_invite_ok(st: BrokerState, g: CloudGrant, session_id: str) -> bool {
+    let .Some(ph) = g.bound_peer else { return false }
+    if g.revoked || g.draining || g.session_id != session_id || st.revoked_peers.contains(ph) { return false }
+    let .Some(pi) = bka_find_peer(st, ph) else { return false }
+    let p = st.peers[pi]; let ins = st.sched.inspect_worker(ph)
+    if p.health_status == "terminated" || p.ineligibility is .Some(_) || ins.state == .Offline || ins.state == .Revoked { return false }
+    p.connected || ins.active_leases > 0u64
+}
 pub fn broker_issue_permit(mut st: BrokerState, permit_id: Id16, session_id: str,
   invite_ids: Vec<Id16>, expires_s: u64, cloud_only: bool) -> bool {
     if invite_ids.len() == 0u64 || bka_find_permit(st, permit_id) is .Some(_) { return false }
@@ -145,13 +153,7 @@ pub fn broker_issue_permit(mut st: BrokerState, permit_id: Id16, session_id: str
         let iid = invite_ids[i]
         for j in 0..i { if id16_eq(invite_ids[j], iid) { return false } }
         let .Some(gi) = bka_find_grant(st, iid) else { return false }
-        let g = st.grants[gi].clone()
-        let .Some(ph) = g.bound_peer else { return false }
-        if g.revoked || g.draining || g.session_id != session_id || st.revoked_peers.contains(ph) { return false }
-        let .Some(pi) = bka_find_peer(st, ph) else { return false }
-        let p = st.peers[pi]; let ins = st.sched.inspect_worker(ph)
-        if p.health_status == "terminated" || p.ineligibility is .Some(_) || ins.state == .Offline || ins.state == .Revoked { return false }
-        if !p.connected && ins.active_leases == 0u64 { return false }
+        if !bka_permit_invite_ok(st, st.grants[gi], session_id) { return false }
     }
     st.permits.push(CloudPermit { permit_id, session_id: session_id.clone(), invite_ids: invite_ids.clone(), expires_s, cloud_only })
     true
@@ -186,7 +188,7 @@ pub fn broker_expire_cloud_grants(mut st: BrokerState, now_s: u64) -> Vec<[u8; 3
     let revoked = Vec.new<[u8; 32]>()
     for i in 0..st.grants.len() {
         let g = st.grants[i].clone()
-        if g.revoked { continue }
+        if g.revoked { if g.bound_peer is .Some(ph) && !st.revoked_peers.contains(ph) && !revoked.contains(ph) { revoked.push(ph) }; continue }
         if bka_grant_live(g, now_s) { kept.push(g); continue }
         let active = match g.bound_peer { .Some(ph) => bka_peer_active(st, ph), .None => false }
         if active {
