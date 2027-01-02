@@ -3,7 +3,7 @@
 // complete without JavaScript too. (With JavaScript the page also takes them from here when it loads.) Nothing else on the page is text.
 export const CONTENT = {
   name: 'Baku',
-  tagline: 'Agents write Psychoscript. Blender does the rest.',
+  tagline: 'Agents write Blood. Blender does the rest.',
   description: 'No add-on, no arbitrary Python: agents get a confined language, exact rollback and snapshots in a headless Blender that stays warm.',
   install: 'curl -fsSL https://anoma.ly/release/baku/cli/stable/install | sh',
   copy: { idle: 'copy', done: 'copied', announce: 'Copied', label: 'Copy the install command' },
@@ -18,6 +18,6 @@ export const CONTENT = {
   },
   footer: {
     trademark: 'Blender is a registered trademark of the Blender Foundation. Baku is an independent project.',
-    psychoscript: { label: 'Psychoscript', href: 'https://psychoscript.com' },
+    blood: { label: 'Blood', href: 'https://github.com/anomalyco/blood' },
   },
 };

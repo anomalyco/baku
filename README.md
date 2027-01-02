@@ -5,13 +5,15 @@
   </picture>
 </p>
 
-Agents write [Psychoscript](https://github.com/anomalyco/psychoscript). Blender does the rest.
+Agents write [Blood](https://github.com/anomalyco/blood). Blender does the rest.
 
 No add-on, no arbitrary Python: agents get a confined language, exact rollback and snapshots in a headless Blender that stays warm.
 
+[Bloodshot](https://github.com/anomalyco/bloodshot), a code-first film studio written in Blood, runs on Baku.
+
 Runs on Linux x86_64, macOS Apple silicon, and Windows x64.
 
-[Read-only session RPC](SESSION-WATCH.md): discover sessions, stream evaluated scene changes, and request previews locally or over paired iroh connections.
+Read-only session RPC: discover sessions, stream evaluated scene changes, and request previews locally or over paired iroh connections.
 
 ## Install
 
@@ -103,8 +105,7 @@ unverified backend only as a session preference.
 Worker heartbeats cover slot waits and long frames, not just changes in
 progress. They signal a live connection, not a healthy Blender render.
 A stuck background render can keep its slot until you use `job.cancel`.
-`render.frame` has no runtime limit. `script.run` enforces its own work
-budget, excluding GPU admission waits.
+`render.frame` has no runtime limit.
 
 Live simulation caches cannot travel with an isolated render. GPU work
 is refused for unbaked cloth, soft bodies, particles, dynamic paint and
@@ -196,7 +197,7 @@ cache is unavailable, editing continues with disk caching disabled.
 
 ### Sharing idle render capacity
 
-Standard builds include [render workers](crates/ba-farm/README.md). To opt
+Standard builds include render workers (`blood/ba-farm`). To opt
 in, run `ba worker join` on the render machine, then
 `ba --session film worker host <worker-id>` at home. Paste the short-lived
 ticket into the worker's hidden prompt. A grant shares the **whole scene**
@@ -207,7 +208,7 @@ Workers with verified containment pull independent Cycles sequence frames
 and missing contact-sheet tiles. For OptiX and Metal together, enable
 `mixed` previews on both machines. Home compares a shared frame before
 assigning work to a different GPU profile and keeps the job and final files.
-See the [Linux–Mac validation](CROSS-OS-VALIDATION.md). Unconfigured
+Unconfigured
 installations start no farm services.
 
 ### Idle checkpoints
