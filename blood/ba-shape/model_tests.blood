@@ -2408,3 +2408,170 @@ test "model sweep accepts tiny non-zero up vectors" {
     )?
     mt_geom_near(base2, small2, 1e-5f32)
 }
+
+priv fn mt_seg_tri_hit(p0: math.DVec3, p1: math.DVec3, a: math.DVec3, b: math.DVec3, c: math.DVec3) -> bool {
+    let d = math.DVec3.sub(p1, p0)
+    let e1 = math.DVec3.sub(b, a)
+    let e2 = math.DVec3.sub(c, a)
+    let h = math.DVec3.cross(d, e2)
+    let det = math.DVec3.dot(e1, h)
+    if std.f64.abs(det) < 1e-15f64 {
+        return false
+    }
+    let inv = 1.0f64 / det
+    let s = math.DVec3.sub(p0, a)
+    let u = inv * math.DVec3.dot(s, h)
+    if u < -1e-12f64 || u > 1.0f64 + 1e-12f64 {
+        return false
+    }
+    let q = math.DVec3.cross(s, e1)
+    let v = inv * math.DVec3.dot(d, q)
+    if v < -1e-12f64 || u + v > 1.0f64 + 1e-12f64 {
+        return false
+    }
+    let t = inv * math.DVec3.dot(e2, q)
+    t > 1e-12f64 && t < 1.0f64 - 1e-12f64
+}
+
+priv fn mt_tris_share_vert(t1: [u32; 3], t2: [u32; 3]) -> bool {
+    for i in 0u64..3u64 {
+        for j in 0u64..3u64 {
+            if t1[i] == t2[j] {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn mt_count_disjoint_tri_hits(g: ba_shape.Geometry) -> u64 {
+    let hits = 0u64
+    let nt = g.indices.len()
+    for i in 0u64..nt {
+        let t1 = g.indices[i]
+        let a = ba_shape.dv3_from_arr(g.positions[t1[0].to_u64()])
+        let b = ba_shape.dv3_from_arr(g.positions[t1[1].to_u64()])
+        let c = ba_shape.dv3_from_arr(g.positions[t1[2].to_u64()])
+        for j in (i + 1u64)..nt {
+            let t2 = g.indices[j]
+            if mt_tris_share_vert(t1, t2) {
+                continue
+            }
+            let d = ba_shape.dv3_from_arr(g.positions[t2[0].to_u64()])
+            let e = ba_shape.dv3_from_arr(g.positions[t2[1].to_u64()])
+            let f = ba_shape.dv3_from_arr(g.positions[t2[2].to_u64()])
+            if mt_seg_tri_hit(a, b, d, e, f)
+                || mt_seg_tri_hit(b, c, d, e, f)
+                || mt_seg_tri_hit(c, a, d, e, f)
+                || mt_seg_tri_hit(d, e, a, b, c)
+                || mt_seg_tri_hit(e, f, a, b, c)
+                || mt_seg_tri_hit(f, d, a, b, c)
+            {
+                hits += 1u64
+            }
+        }
+    }
+    hits
+}
+
+test "model closed up tube falls back to transport without self-intersection" {
+    let path: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 2.0f32],
+        [1.0f32, 1.0f32, 2.0f32],
+        [2.0f32, 0.0f32, -2.0f32],
+    ]
+    for segs in [3u64, 4u64, 8u64] {
+        let g = ba_shape.model.tube(
+            path,
+            ba_shape.model.TubeOptions {
+                radius: 0.0625f32,
+                segments: segs,
+                closed: true,
+                up: .Some([0.0f32, 0.0f32, 1.0f32]),
+            },
+        )?
+        let rep = ba_shape.topology.inspect_geometry(g)?
+        assert rep.watertight
+        assert rep.consistent_winding
+        assert rep.euler == 0i64
+        assert mt_count_disjoint_tri_hits(g) == 0u64
+    }
+}
+
+test "model extrude_2d rejects bevel that flattens one axis at float32 precision" {
+    let outline: [[f32; 2]; 4] = [
+        [16777216.0f32, 0.0f32],
+        [16777232.0f32, 0.0f32],
+        [16777232.0f32, 4.0f32],
+        [16777216.0f32, 4.0f32],
+    ]
+    let holes = Vec.new<Vec<[f32; 2]>>()
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outline,
+        holes.view_of(),
+        2.0f32,
+        ba_shape.model.ExtrudeOptions { caps: false, bevel: 0.25f32, bevel_segments: 1u64 },
+    ))
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outline,
+        holes.view_of(),
+        2.0f32,
+        ba_shape.model.ExtrudeOptions { caps: true, bevel: 0.25f32, bevel_segments: 1u64 },
+    ))
+}
+
+test "model Value ellipse rejects radii that underflow float32 to zero" {
+    for bad_r in [1e-50f64, -1e-50f64] {
+        let r0 = ba_shape.Value.obj()
+        r0.set("z", ba_shape.Value.float(0.0f64))
+        r0.set("rx", ba_shape.Value.float(1.0f64))
+        r0.set("ry", ba_shape.Value.float(1.0f64))
+        r0.set("n", ba_shape.Value.uint(4u64))
+        let r1 = ba_shape.Value.obj()
+        r1.set("z", ba_shape.Value.float(1.0f64))
+        r1.set("rx", ba_shape.Value.float(bad_r))
+        r1.set("ry", ba_shape.Value.float(bad_r))
+        r1.set("n", ba_shape.Value.uint(4u64))
+        let ring_vals = Vec.with_capacity<ba_shape.Value>(2u64)
+        ring_vals.push(r0)
+        ring_vals.push(r1)
+        let args: [ba_shape.Value] = [ba_shape.Value.arr(move ring_vals)]
+        mt_reject_geom(try ba_shape.sweep.build("loft", args, ba_shape.Value.obj()))
+    }
+}
+
+test "model closed sweep rejects huge non-whole-turn twists via modulo 360" {
+    let prof: [[f32; 2]; 4] = [
+        [-0.1f32, -0.05f32],
+        [0.1f32, -0.05f32],
+        [0.1f32, 0.05f32],
+        [-0.1f32, 0.05f32],
+    ]
+    let path_dup: [[f32; 3]; 5] = [
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [-1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, -1.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+    ]
+    // 2^62 is exact in f32 and equals 184 deg mod 360.
+    let huge: f32 = 4611686018427387904.0f32
+    let tw: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32, huge]
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        prof,
+        path_dup,
+        ba_shape.model.SweepOptions { twists_deg: tw, closed: true },
+    ))
+    let path4: [[f32; 3]; 4] = [
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [-1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, -1.0f32, 0.0f32],
+    ]
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        prof,
+        path4,
+        ba_shape.model.SweepOptions { twist_deg: huge, closed: true },
+    ))
+}

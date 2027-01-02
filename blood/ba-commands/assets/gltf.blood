@@ -1642,12 +1642,14 @@ priv fn decode(bytes: [u8], external: [(str, Vec<u8>)], fps: f64) -> Result<ba_c
         let mname = nonempty_or(ba_commands.jv.str_at(mat_json, "name"), "Material_${mi}")
         let mat = ba_commands.assets.model.Material.default_mat(mname.clone())
         if ba_commands.jv.has(mat_json.clone(), "extras") {
-            match ba_commands.assets.model.decode_extras_object(ba_commands.jv.get_or_null(mat_json.clone(), "extras")) {
-                .Ok(opt) => match opt {
-                    .Some(obj) => mat.extras = .Some(obj),
-                    .None => mat.extras = .None,
-                },
-                .Err(msg) => return .Err(ce("material '${mname}': ${msg}")),
+            let ex_raw = ba_commands.jv.get_or_null(mat_json.clone(), "extras")
+            if ex_raw.is_object() {
+                match ba_commands.assets.model.decode_extras_object(ex_raw) {
+                    .Ok(opt) => mat.extras = opt,
+                    .Err(msg) => return .Err(ce("material '${mname}': ${msg}")),
+                }
+            } else {
+                model.warnings.push("material '${mname}' non-object extras skipped (only JSON object extras are stored)")
             }
         }
         let pbr = ba_commands.jv.get_or_null(mat_json, "pbrMetallicRoughness")

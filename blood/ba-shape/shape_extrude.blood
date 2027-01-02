@@ -566,6 +566,18 @@ priv fn ex_build_beveled(
                 if !(dx * edx + dy * edy > 0.0f64) {
                     fail ba_shape.err("the bevel is too large for the profile or its holes | fix: use a smaller bevel")
                 }
+                if s == 0u64 {
+                    let elen = std.f64.sqrt(edx * edx + edy * edy)
+                    let nx = -edy / elen
+                    let ny = edx / elen
+                    let ra = rounded[i]
+                    let rb = rounded[(i + 1u64) % n]
+                    let da = (ra[0].to_f64() - p[0].to_f64()) * nx + (ra[1].to_f64() - p[1].to_f64()) * ny
+                    let db = (rb[0].to_f64() - pn[0].to_f64()) * nx + (rb[1].to_f64() - pn[1].to_f64()) * ny
+                    if !(da > 0.0f64 && db > 0.0f64) {
+                        fail ba_shape.err("the bevel is too small for the profile's float32 precision | fix: use a larger bevel, move the profile closer to the origin, or pass 0")
+                    }
+                }
             }
             layer.push(rounded)
         }

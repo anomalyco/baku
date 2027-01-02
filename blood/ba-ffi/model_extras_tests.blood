@@ -747,3 +747,47 @@ test "material extras persist through standalone blend save open" {
         assert opened_tint_ok
     }
 }
+
+test "material extras invalid array and null idprops survive DOM conversion as rejected" {
+    provide { std.Unsafe, FfiOs } {
+        let eng = match ba_commands.dom.NativeEngine.new() {
+            .Ok(e) => e,
+            .Err(_) => { assert false; return }
+        }
+        let m_arr = match eng.create(ba_commands.dom.Kind.Material, "ArrMat") {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return }
+        }
+        let m_null = match eng.create(ba_commands.dom.Kind.Material, "NullMat") {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return }
+        }
+        let key = ba_commands.assets.model.GLTF_EXTRAS_IDPROP
+        let arr_v = match ba_commands.jv.parse("[1, 2]") {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert eng.idprop_set(m_arr, key.clone(), arr_v).is_ok()
+        assert eng.idprop_set(m_null, key.clone(), ba_commands.jv.null_v()).is_ok()
+        let sc = scene_from_cmd_engine(eng)
+        let h = met_document_scene()?
+        defer met_drop_scene(h)
+        let (si, sb, _old) = scene_take(h)?
+        let arr_id = 0u32
+        let null_id = 0u32
+        for m in sc.materials {
+            if m.name == "ArrMat" { arr_id = m.id }
+            if m.name == "NullMat" { null_id = m.id }
+        }
+        scene_put(si, sb, move sc)
+        assert arr_id != 0u32 && null_id != 0u32
+        for mid in [arr_id, null_id] {
+            let get_res = try met_get_extras(h, mid)
+            assert get_res.is_err()
+            assert met_set_extras(h, mid, "{\"k\":1}", 1u32) == BaStatus.InvalidArgument
+            // Explicit replace/clear still recovers.
+            assert met_set_extras(h, mid, "{\"k\":1}", 0u32) == BaStatus.Ok
+            assert met_get_extras(h, mid)? == "{\"k\":1}"
+        }
+    }
+}

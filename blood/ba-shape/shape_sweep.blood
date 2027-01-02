@@ -126,16 +126,52 @@ priv fn sw_parse_ring2(v: ba_shape.Value, label: str) -> Vec<[f32; 2]> fails { b
     out
 }
 
+priv fn sw_nonneg_f32(v: ba_shape.Value, label: str) -> f32 fails { ba_shape.ShapeError } {
+    let .Some(x) = ba_shape.Value.as_f64(v) else {
+        fail ba_shape.diag.err(
+            "${label} must be a finite number",
+            .Some(ba_shape.Value.display(v)),
+            "pass a finite number",
+            .None,
+        )
+    }
+    if !std.f64.is_finite(x) {
+        fail ba_shape.err("${label} must be a finite number | fix: pass a finite number")
+    }
+    if x < 0.0f64 {
+        fail ba_shape.err("${label} must be 0 or above | fix: pass a non-negative number")
+    }
+    if x == 0.0f64 {
+        return 0.0f32
+    }
+    let f = x.to_f32()
+    if !std.f32.is_finite(f) {
+        fail ba_shape.err("${label} is too large for float32 | fix: use a smaller number")
+    }
+    if f == 0.0f32 {
+        fail ba_shape.err("${label} underflows to 0 in float32 | fix: use a larger value, or pass exact 0 for a pointed tip")
+    }
+    f
+}
+
+priv fn sw_is_whole_turn_diff(a_deg: f64, b_deg: f64) -> bool {
+    let ra = std.f64.rem_euclid(a_deg, 360.0f64)
+    let rb = std.f64.rem_euclid(b_deg, 360.0f64)
+    let d = std.f64.abs(ra - rb)
+    let wrapped = if d > 180.0f64 { 360.0f64 - d } else { d }
+    std.f64.is_finite(wrapped) && wrapped <= 0.036f64
+}
+
 priv fn sw_parse_radius_item(item: ba_shape.Value, label: str) -> [f32; 2] fails { ba_shape.ShapeError } {
     if ba_shape.Value.is_array(item) {
         if ba_shape.Value.len(item) != 2u64 {
             fail ba_shape.err("${label}: use a number or [rx, ry] | fix: pass two radii")
         }
-        let rx = ba_shape.shape.num(ba_shape.Value.at_or_null(item, 0u64), label)?
-        let ry = ba_shape.shape.num(ba_shape.Value.at_or_null(item, 1u64), label)?
+        let rx = sw_nonneg_f32(ba_shape.Value.at_or_null(item, 0u64), label)?
+        let ry = sw_nonneg_f32(ba_shape.Value.at_or_null(item, 1u64), label)?
         [rx, ry]
     } else {
-        let r = ba_shape.shape.num(item, "r")?
+        let r = sw_nonneg_f32(item, "r")?
         [r, r]
     }
 }
@@ -368,6 +404,7 @@ priv fn sw_build_frames(
     twist_deg: f32,
     twists_deg: [f32],
     up: Option<[f32; 3]>,
+    ring_sides: u64,
     label: str,
 ) -> Vec<sw_Frame> fails { ba_shape.ShapeError } {
     let n = path.len()
@@ -539,8 +576,7 @@ priv fn sw_build_frames(
         }
     }
     if closed && twists_deg.len() == 0u64 {
-        let turns = twist_deg.to_f64() / 360.0f64
-        if !(std.f64.abs(turns - std.f64.round(turns)) <= 1e-4f64) {
+        if !sw_is_whole_turn_diff(twist_deg.to_f64(), 0.0f64) {
             fail ba_shape.err("closed path: twist_deg must be a multiple of 360 | fix: use a whole number of turns")
         }
     }
@@ -594,7 +630,15 @@ priv fn sw_build_frames(
                 math.DVec3.dot(t_a, math.DVec3.cross(u_a, u_ret)),
                 math.DVec3.dot(u_a, u_ret),
             )
-            if std.f64.abs(raw_seam) > 1e-9f64 {
+            let fold_limit = if ring_sides >= 3u64 {
+                std.f64.PI - std.f64.TAU / ring_sides.to_f64()
+            } else {
+                std.f64.PI
+            }
+            let best_seam = 0.0f64
+            let best_roll = 0.0f64
+            let has_seam = std.f64.abs(raw_seam) > 1e-9f64
+            if has_seam {
                 let alt = if raw_seam > 0.0f64 {
                     raw_seam - std.f64.TAU
                 } else {
@@ -613,13 +657,70 @@ priv fn sw_build_frames(
                     alt,
                 )
                 if roll_alt < roll_raw {
-                    seam = alt
+                    best_seam = alt
+                    best_roll = roll_alt
                 } else {
-                    seam = raw_seam
+                    best_seam = raw_seam
+                    best_roll = roll_raw
                 }
             } else {
-                seam = 0.0f64
+                best_roll = sw_max_seam_roll(
+                    frames.view_of(),
+                    tangents.view_of(),
+                    seam_frac.view_of(),
+                    0.0f64,
+                )
             }
+            if has_seam || best_roll >= fold_limit {
+                let b_frames = Vec.filled<sw_Frame>(n, sw_Frame {})
+                b_frames[anchor_idx] = frames[anchor_idx]
+                for step in 1u64..n {
+                    let prev_i = (anchor_idx + step - 1u64) % n
+                    let cur_i = (anchor_idx + step) % n
+                    let prev = b_frames[prev_i]
+                    let uv = sw_transport_frame_d(prev.u, prev.t, tangents[cur_i])
+                    b_frames[cur_i] = sw_Frame { u: uv.0, v: uv.1, t: tangents[cur_i] }
+                }
+                let b_end = sw_transport_frame_d(b_frames[last_i].u, b_frames[last_i].t, t_a).0
+                let b_seam = std.f64.atan2(
+                    math.DVec3.dot(t_a, math.DVec3.cross(u_a, b_end)),
+                    math.DVec3.dot(u_a, b_end),
+                )
+                let roll_b_arc = sw_max_seam_roll(
+                    b_frames.view_of(),
+                    tangents.view_of(),
+                    seam_frac.view_of(),
+                    b_seam,
+                )
+                if roll_b_arc < best_roll {
+                    frames = b_frames.clone()
+                    best_seam = b_seam
+                    best_roll = roll_b_arc
+                }
+                if best_roll >= fold_limit {
+                    let uni_frac = Vec.filled<f64>(n, 0.0f64)
+                    let nf = n.to_f64()
+                    for step in 1u64..n {
+                        uni_frac[(anchor_idx + step) % n] = step.to_f64() / nf
+                    }
+                    let roll_b_uni = sw_max_seam_roll(
+                        b_frames.view_of(),
+                        tangents.view_of(),
+                        uni_frac.view_of(),
+                        b_seam,
+                    )
+                    if roll_b_uni < best_roll {
+                        frames = b_frames
+                        seam_frac = uni_frac
+                        best_seam = b_seam
+                        best_roll = roll_b_uni
+                    }
+                }
+                if best_roll >= fold_limit {
+                    fail ba_shape.err("closed path twists too sharply across one span for ${ring_sides} sides | fix: add intermediate path points or increase segments")
+                }
+            }
+            seam = best_seam
         } else {
             let last = frames[n - 1u64]
             let uv_end = sw_transport_frame_d(last.u, last.t, tangents[0])
@@ -889,7 +990,7 @@ pub fn build_tube_core(
         fail ba_shape.err("the tube has no point with a positive radius | fix: give at least one path point a radius above 0")
     }
     let no_twists = Vec.with_capacity<f32>(0u64)
-    let frames = sw_build_frames(points.view_of(), closed, 0.0f32, no_twists.view_of(), up, "path")?
+    let frames = sw_build_frames(points.view_of(), closed, 0.0f32, no_twists.view_of(), up, segs, "path")?
     let do_start = !closed && caps && !is_apex[0]
     let do_end = !closed && caps && !is_apex[m - 1u64]
     let counts = sw_apex_counts(is_apex.view_of(), segs, closed, do_start, do_end, "tube")?
@@ -1109,19 +1210,19 @@ priv fn sw_parse_scale_option(o: ba_shape.Value, raw_len: u64) -> (Vec<f32>, Vec
                 if all_pairs {
                     for j in 0u64..len {
                         let item = ba_shape.Value.at_or_null(v, j)
-                        let sx = ba_shape.shape.num(ba_shape.Value.at_or_null(item, 0u64), "scale")?
-                        let sy = ba_shape.shape.num(ba_shape.Value.at_or_null(item, 1u64), "scale")?
+                        let sx = sw_nonneg_f32(ba_shape.Value.at_or_null(item, 0u64), "scale")?
+                        let sy = sw_nonneg_f32(ba_shape.Value.at_or_null(item, 1u64), "scale")?
                         scales_xy.push([sx, sy])
                     }
                 } else if all_scalars {
                     for j in 0u64..len {
-                        scales.push(ba_shape.shape.num(ba_shape.Value.at_or_null(v, j), "scale")?)
+                        scales.push(sw_nonneg_f32(ba_shape.Value.at_or_null(v, j), "scale")?)
                     }
                 } else {
                     fail ba_shape.err("scale: use numbers or [sx, sy] pairs | fix: give every path point one scale")
                 }
             } else {
-                let s = ba_shape.shape.num(v, "scale")?
+                let s = sw_nonneg_f32(v, "scale")?
                 for i in 0u64..raw_len {
                     scales.push(s)
                 }
@@ -1286,8 +1387,7 @@ pub fn build_sweep_core(
             fail ba_shape.err("duplicate path point ${i} has conflicting scales | fix: remove the duplicate point or give coincident points the same scale")
         }
         if twists_deg_in.len() > 0u64 {
-            let diff = (twists_deg_in[i].to_f64() - twists_deg_in[prev_idx].to_f64()) / 360.0f64
-            if !(std.f64.abs(diff - std.f64.round(diff)) <= 1e-4f64) {
+            if !sw_is_whole_turn_diff(twists_deg_in[i].to_f64(), twists_deg_in[prev_idx].to_f64()) {
                 fail ba_shape.err("duplicate path point ${i} has a conflicting twist angle | fix: remove the duplicate point or use twist angles that differ by a whole number of turns")
             }
         }
@@ -1323,7 +1423,7 @@ pub fn build_sweep_core(
     if !any_full {
         fail ba_shape.err("the sweep has no point with a non-zero scale | fix: give at least one path point a positive scale")
     }
-    let frames = sw_build_frames(points.view_of(), closed, twist_deg, twists.view_of(), up, "path")?
+    let frames = sw_build_frames(points.view_of(), closed, twist_deg, twists.view_of(), up, n, "path")?
     let do_start = !closed && caps && !is_apex[0]
     let do_end = !closed && caps && !is_apex[m - 1u64]
     let counts = sw_apex_counts(is_apex.view_of(), n, closed, do_start, do_end, "sweep")?
@@ -1481,8 +1581,8 @@ priv fn sw_parse_loft_rings(v: ba_shape.Value) -> Vec<Vec<[f32; 3]>> fails { ba_
             }
         } else if ba_shape.Value.is_object(item) {
             let z = ba_shape.shape.num(ba_shape.Value.get_or_null(item, "z"), "${label}.z")?
-            let rx = ba_shape.shape.num(ba_shape.Value.get_or_null(item, "rx"), "${label}.rx")?
-            let ry = ba_shape.shape.num(ba_shape.Value.get_or_null(item, "ry"), "${label}.ry")?
+            let rx = sw_nonneg_f32(ba_shape.Value.get_or_null(item, "rx"), "${label}.rx")?
+            let ry = sw_nonneg_f32(ba_shape.Value.get_or_null(item, "ry"), "${label}.ry")?
             let n = ba_shape.shape.count(ba_shape.Value.get_or_null(item, "n"), 0u64, 3u64, std.u64.MAX, "${label}.n")?
             let cx = sw_opt_num(item, "cx", 0.0f32)?
             let cy = sw_opt_num(item, "cy", 0.0f32)?

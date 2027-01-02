@@ -3613,27 +3613,37 @@ priv fn lc_material_from_dom(m: ba_commands.dom.MaterialData) -> MaterialData {
         mat.graph = lc_graph_from_node_tree(m.node_tree.clone())
     }
     mat.idprops = lc_idprops_from_dom(m.idprops.clone(), m.idprop_bytes.clone())
-    match m.idprops.get_cloned(ba_commands.assets.model.GLTF_EXTRAS_IDPROP.clone()) {
-        .Some(v) => {
-            if v.clone() is .Object { keys: _, values: _ } {
-                let extras_key = ba_commands.assets.model.GLTF_EXTRAS_IDPROP.clone()
-                match ba_commands.assets.model.decode_extras_object(v.clone()) {
-                    .Ok(.Some(obj)) => {
-                        let _ = mat.idprops.remove(extras_key.clone())
-                        mat.idprops.insert(extras_key.clone(), IdProp.Text { value: ba_commands.jv.encode_sorted(obj) })
-                    }
-                    .Ok(.None) => {
-                        let _ = mat.idprops.remove(extras_key.clone())
-                    }
-                    .Err(_) => {
-                        let encoded = ba_commands.jv.encode(v)
-                        let _ = mat.idprops.remove(extras_key.clone())
-                        mat.idprops.insert(extras_key.clone(), IdProp.Text { value: encoded })
+    let extras_key = ba_commands.assets.model.GLTF_EXTRAS_IDPROP.clone()
+    if m.idprop_bytes.get_cloned(extras_key.clone()) is .None {
+        match m.idprops.get_cloned(extras_key.clone()) {
+            .Some(v) => match v.clone() {
+                .Str { value: _ } => {}
+                .Object { keys: _, values: _ } => {
+                    match ba_commands.assets.model.decode_extras_object(v.clone()) {
+                        .Ok(.Some(obj)) => {
+                            let _ = mat.idprops.remove(extras_key.clone())
+                            mat.idprops.insert(extras_key.clone(), IdProp.Text { value: ba_commands.jv.encode_sorted(obj) })
+                        }
+                        .Ok(.None) => {
+                            let _ = mat.idprops.remove(extras_key.clone())
+                        }
+                        .Err(_) => {
+                            let encoded = ba_commands.jv.encode(v)
+                            let _ = mat.idprops.remove(extras_key.clone())
+                            mat.idprops.insert(extras_key.clone(), IdProp.Text { value: encoded })
+                        }
                     }
                 }
-            }
+                _ => {
+                    // Preserve invalid non-object values (e.g. [1, 2], null) that generic
+                    // IdProp conversion would drop, so getter/merge/export reject them.
+                    let encoded = ba_commands.jv.encode(v)
+                    let _ = mat.idprops.remove(extras_key.clone())
+                    mat.idprops.insert(extras_key.clone(), IdProp.Text { value: encoded })
+                }
+            },
+            .None => {}
         }
-        .None => {}
     }
     mat
 }
@@ -9446,6 +9456,10 @@ priv fn lc_model_from_scene(
 }
 
 priv fn lc_export_model_gltf(model: ba_commands.assets.model.Model, ce: ba_commands.dom.NativeEngine, path: str, fmt: str, embed: bool, y_up: bool) -> () needs { std.sys.Fs } fails { FfiError } {
+    match ba_commands.assets.scene.validate_gltf_material_extras(ce, model) {
+        .Ok(_) => {},
+        .Err(e) => fail err_engine(ba_protocol.CommandError.format(e)),
+    }
     let res = ba_commands.assets.gltf.write_model_gltf(model, y_up, embed)
     match res {
         .Err(e) => fail err_engine(ba_protocol.CommandError.format(e)),
@@ -10240,12 +10254,14 @@ priv fn lc_gltf_import_model_basic(bytes: [u8], stem: str, dir: str) -> Result<b
             m.double_sided = ba_commands.jv.bool_at(mj.clone(), "doubleSided") ?? false
         }
         if ba_commands.jv.has(mj.clone(), "extras") {
-            match ba_commands.assets.model.decode_extras_object(ba_commands.jv.get_or_null(mj.clone(), "extras")) {
-                .Ok(opt) => match opt {
-                    .Some(obj) => m.extras = .Some(obj),
-                    .None => m.extras = .None,
-                },
-                .Err(msg) => return .Err("material '${nm}': ${msg}"),
+            let ex_raw = ba_commands.jv.get_or_null(mj.clone(), "extras")
+            if ex_raw.is_object() {
+                match ba_commands.assets.model.decode_extras_object(ex_raw) {
+                    .Ok(opt) => m.extras = opt,
+                    .Err(msg) => return .Err("material '${nm}': ${msg}"),
+                }
+            } else {
+                model.warnings.push("material '${nm}' non-object extras skipped (only JSON object extras are stored)")
             }
         }
         model.materials.push(move m)
